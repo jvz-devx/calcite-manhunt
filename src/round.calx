@@ -19,6 +19,8 @@ const DROP: i32 = 12
 const OVERWORLD: str = "minecraft:overworld"
 const COMPASS: str = "tracker"
 const HORN: str = "taunt"
+/// Ticks between asking a paused round to go on and that it does.
+const RESUME: i64 = 100
 
 @message(region: "refresh")
 pub struct RoundBeat {
@@ -69,7 +71,8 @@ pub struct VoiceRules {
     pub distance: i32
 }
 
-/// What a region tells the global instance: `death`, `dragon`, `stop`, `crate`, `taunt` or `landed`.
+/// What a region tells the global instance: `death`, `dragon`, `stop`, `pause`, `resume`, `crate`,
+/// `taunt` or `landed`.
 @message(global: "hear")
 pub struct News {
     pub kind: String
@@ -144,11 +147,44 @@ pub fn answered(ctx: GlobalCtx, r: IoResult) ! AbiError {
 }
 
 fn finish(ctx: GlobalCtx, play: mut Play, runners_won: bool, result: String) ! AbiError {
+    if play.paused {
+        play.paused = false
+        try answer(ctx, "pause", play, String("off"))
+    }
     play.phase = String("over")
     play.since = 0
     play.runners_won = runners_won
     play.result = result.copy()
     try say_all(ctx, "{result}. Back to the lobby in 10 seconds.", "gold")
+}
+
+// Pauses the round, or has it go on after a countdown.
+fn set_pause(ctx: GlobalCtx, play: mut Play, on: bool) ! AbiError {
+    if play.phase != "headstart" and play.phase != "hunt" { return }
+    if on {
+        if play.paused and play.resume_in == 0 { return }
+        play.resume_in = 0
+        try say_all(ctx, String("The round is paused."), "yellow")
+        if play.paused { return }
+        play.paused = true
+        try set_pvp(ctx, false)
+        try answer(ctx, "pause", play, String("on"))
+    } else if play.paused and play.resume_in == 0 {
+        play.resume_in = RESUME
+        try say_all(ctx, String("The round goes on in 5 seconds!"), "yellow")
+    }
+}
+
+// A paused round's half second. Its clocks stand still.
+fn wait_on(ctx: GlobalCtx, play: mut Play) ! AbiError {
+    if play.jammed_until > 0 { play.jammed_until += 10 }
+    if play.resume_in == 0 { return }
+    play.resume_in -= 10
+    if play.resume_in > 0 { return }
+    play.paused = false
+    try set_pvp(ctx, play.phase == "hunt")
+    try answer(ctx, "pause", play, String("off"))
+    try say_all(ctx, String("Go!"), "green")
 }
 
 fn runners_left(play: Play) -> i32 {
@@ -169,7 +205,18 @@ pub fn pulse(ctx: GlobalCtx) ! AbiError {
     let s = play.settings()
     let online = try ctx.server_players()
     try enroll(ctx, mut play, s, online)
-    play.since += 10
+    if play.paused {
+        try wait_on(ctx, mut play)
+    } else {
+        play.since += 10
+        try go_on(ctx, mut play, s, online, now, second)
+    }
+    try track(ctx, play, s, online, second)
+    try play.put(ctx)
+    for p in online { try (RoundBeat { player: p.player }).send(ctx, To.Player(Player { raw: p.player }), Delivery {}) }
+}
+
+fn go_on(ctx: GlobalCtx, play: mut Play, s: Settings, online: List<PlayerInfo>, now: i64, second: bool) ! AbiError {
     if play.phase == "gather" {
         let here = play.fighters.filter(|f| f.role == RUNNER and online.any(|p| id_of(p) == f.uuid)).len()
         let all = here == play.fighters.filter(|f| f.role == RUNNER).len()
@@ -202,9 +249,6 @@ pub fn pulse(ctx: GlobalCtx) ! AbiError {
     } else if play.phase == "leave" and second and (online.is_empty() or play.since >= 300) {
         try answer(ctx, "empty", play, String())
     }
-    try track(ctx, play, s, online, second)
-    try play.put(ctx)
-    for p in online { try (RoundBeat { player: p.player }).send(ctx, To.Player(Player { raw: p.player }), Delivery {}) }
 }
 
 // Gives everyone who is here a role, by what the lobby sent or the rule for late players.
@@ -248,7 +292,10 @@ fn bar_spec(play: Play, s: Settings) -> List<u8> {
     var full = 1.0
     var color = 6
     var words = String()
-    if play.phase == "gather" {
+    if play.paused {
+        color = 4
+        words = if play.resume_in > 0 { "Going on in {(play.resume_in + 19) / 20}" } else { String("Paused") }
+    } else if play.phase == "gather" {
         words = String("Waiting for everyone to arrive")
     } else if play.phase == "headstart" {
         let all = i64(s.headstart).max(1) * 20
@@ -336,6 +383,8 @@ fn hear(ctx: GlobalCtx, n: News) ! AbiError {
         try answer(ctx, "spawn", play, n.words)
     } else if n.kind == "stop" {
         try finish(ctx, mut play, false, String("The round was stopped"))
+    } else if n.kind == "pause" or n.kind == "resume" {
+        try set_pause(ctx, mut play, n.kind == "pause")
     } else if n.kind == "dragon" and play.phase == "hunt" {
         try finish(ctx, mut play, true, String("The runners win: the dragon is dead"))
     } else if n.kind == "death" {
@@ -451,6 +500,12 @@ fn bring_up(ctx: RegionCtx, p: Player) ! AbiError {
             if stage != "platform" and me.role != SPECTATOR { try start_title(ctx, p, me.role) }
         }
     }
+    if play.paused and body.stage == "ground" and me.role != SPECTATOR {
+        try hold_still(ctx, p, mut needle)
+    } else if needle.held {
+        needle.held = false
+        try needle.put(ctx, p)
+    }
     if play.phase == "over" and not body.told_end {
         let won = me.role != SPECTATOR and (me.role == RUNNER) == play.runners_won
         try ctx.player_send_title(p, text_bytes(if me.role == SPECTATOR or play.result.contains("stopped") { String("Round over") } else if won { String("You win!") } else { String("You lose") }, if won { "green" } else { "red" }), text_bytes(play.result, "white"), 10, 100, 20)
@@ -504,6 +559,39 @@ fn move_to(ctx: RegionCtx, p: Player, stage: str, at: Location, overworld: bool,
     if stage == "platform" { try care(ctx, p) }
     if stage == "ground" and landing.is_empty() { try (News { kind: "landed", uuid: "", words: "{i32.saturate(to.x.floor())} {i32.saturate(to.y)} {i32.saturate(to.z.floor())}" }).send(ctx, To.Global, Delivery {}) }
     return true
+}
+
+// Keeps a player where they were as the round was paused, and safe. They may fall to the ground, as
+// the server kicks who hangs in the air.
+fn hold_still(ctx: RegionCtx, p: Player, needle: mut Needle) ! AbiError {
+    let ok(body) = ctx.player_entity(p) else {
+        // Dead, so they respawn somewhere else.
+        needle.held = false
+        try needle.put(ctx, p)
+        return
+    }
+    for (name, level) in [("minecraft:slowness", 9), ("minecraft:resistance", 4), ("minecraft:fire_resistance", 0), ("minecraft:water_breathing", 0)] {
+        let kind = try ctx.id_resolve(REGISTRY_MOB_EFFECT, name)
+        if let err(e) = ctx.entity_add_effect(body, kind, 30, level, 0) { try calm(ctx, "pause", e) }
+    }
+    let at = try ctx.player_location(p)
+    if not needle.held {
+        needle.held = true
+        needle.held_world = at.world
+        needle.held_x = at.x
+        needle.held_y = at.y
+        needle.held_z = at.z
+        try needle.put(ctx, p)
+        return
+    }
+    if at.world == needle.held_world and (at.x - needle.held_x).abs() < 1.5 and (at.z - needle.held_z).abs() < 1.5 and at.y < needle.held_y + 1.5 {
+        if at.y < needle.held_y - 0.5 {
+            needle.held_y = at.y
+            try needle.put(ctx, p)
+        }
+        return
+    }
+    try ctx.player_teleport(p, Location { world: needle.held_world, x: needle.held_x, y: needle.held_y, z: needle.held_z, yaw: at.yaw, pitch: at.pitch })
 }
 
 fn care(ctx: RegionCtx, p: Player) ! AbiError {
@@ -612,6 +700,10 @@ pub fn taunt(ctx: RegionCtx, p: Player) ! AbiError {
     let id = try player_id(ctx, p)
     let me = play.fighter(id) else return
     if not may_taunt(play, s, me.role) { return }
+    if play.paused {
+        try ctx.player_send(p, text_bytes(String("The round is paused"), "yellow"), true)
+        return
+    }
     var needle = try Needle.of(ctx, p)
     let now = try ctx.server_tick()
     if now < needle.taunt_from {

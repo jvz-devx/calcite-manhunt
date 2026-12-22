@@ -1,5 +1,5 @@
 id = "manhunt"
 name = "Manhunt"
 version = "0.1.0"
-api_version = "1.7"
+api_version = "1.11"
 capabilities = ["events", "commands", "world_write", "player_admin", "persistence", "virtual", "files", "messaging", "providers"]

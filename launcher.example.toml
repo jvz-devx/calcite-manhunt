@@ -12,7 +12,9 @@ game_port = 25566
 
 # online_mode = true
 # max_players = 20
+# For the round server. A lower simulation distance costs the least and helps the most.
 # view_distance = 10
+# simulation_distance = 6
 # bind = ""
 # The first seed to try. Later rounds are random again.
 # seed = 1234

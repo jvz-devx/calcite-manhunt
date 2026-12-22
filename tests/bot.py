@@ -109,7 +109,7 @@ class Bot:
         self.joined = self.loaded = False
         self.pos = (0.0, 0.0, 0.0)
         self.window, self.stamp, self.title, self.menu = 0, 0, "", {}
-        self.hotbar, self.bar, self.board, self.mode, self.sequence = {}, "", [], None, 0
+        self.hotbar, self.bar, self.boss, self.board, self.mode, self.sequence = {}, "", "", [], None, 0
         self.dimension = None
         self.around, self.health = {}, 20.0
         self.raw(varint(0) + varint(779) + text(host) + struct.pack(">H", port) + varint(intent))
@@ -230,7 +230,10 @@ class Bot:
         elif name == "set_player_inventory":
             self.hotbar[r.varint()] = r.data[r.at:]
         elif name == "boss_event":
-            self.boss = " ".join(words(r.data[16:]))
+            # Only a new bar and a new title carry words, not its progress or color.
+            r.take(16)
+            if r.varint() in (0, 3):
+                self.boss = " ".join(words(r.data[r.at:]))
         elif name == "set_score":
             self.board.append(" ".join(words(r.data)))
         elif name == "game_event":

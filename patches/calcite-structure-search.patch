@@ -1,0 +1,15 @@
+diff --git a/src/server/chunk_jobs.calx b/src/server/chunk_jobs.calx
+index efb7088..4017699 100644
+--- a/src/server/chunk_jobs.calx
++++ b/src/server/chunk_jobs.calx
+@@ -8149,7 +8149,9 @@ impl GenOut {
+             s.to_io.send(Ask.Whole(ChunkPos { x: x, z: z }))
+             progressed = true
+         }
+-        if s.to_tasks == none and s.made == none and sched.ready() > 0 {
++        // A search for a structure waits on the ring searches, which `ready` doesn't count, so it
++        // needs the workers a settled generator let go of too.
++        if s.to_tasks == none and s.made == none and (sched.ready() > 0 or not s.locates.is_empty()) {
+             ensure_made(mut s)
+         }
+         if let t = s.to_tasks.take() {

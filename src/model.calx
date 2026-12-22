@@ -151,7 +151,8 @@ pub struct Round {
     pub spectators: List<String> = []
 }
 
-/// The round server's answers, in `ready.json`, `finished.json` and `empty.json`.
+/// The round server's answers, in `ready.json`, `finished.json` and `empty.json`, and
+/// whether it's paused in `pause.json`, as `on` or `off`.
 @json
 pub struct Answer {
     pub round: String = ""

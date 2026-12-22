@@ -10,7 +10,7 @@ import src.round
 import src.round.{Answered, Boon, Crate, HornCall, Line, News, RoundBeat, RoundRead}
 import src.state.{Admin, Body, Chosen, Config, Desk, Needle, Play, Presets, Room, Trail}
 
-@plugin(id: "manhunt", name: "Manhunt", version: "0.1.0", api: "1.7")
+@plugin(id: "manhunt", name: "Manhunt", version: "0.1.0", api: "1.11")
 pub struct Manhunt {
     config: Config
     admin: Admin
@@ -46,6 +46,8 @@ pub struct Manhunt {
     drop_item: DropItem
     break_block: BreakBlock
     place_block: PlaceBlock
+    hit: Hit
+    use_entity: UseEntity
     menu_event: MenuEvent
     died: Died
     manhunt: ManhuntCommand
@@ -63,6 +65,11 @@ fn guarded(ctx: RegionCtx, e: Event) -> bool ! AbiError {
     return (try ctx.player_game_mode(p)) != GAME_MODE_CREATIVE
 }
 
+// While the round is paused nobody breaks, places, uses or hits anything.
+fn halted(ctx: RegionCtx) -> bool ! AbiError {
+    return not (try in_lobby(ctx)) and (try Play.of(ctx)).paused
+}
+
 @every(ticks: 10)
 pub fn pulse(ctx: GlobalCtx) ! AbiError {
     if (try Config.get(ctx)).role == "lobby" { try lobby.pulse(ctx) } else { try round.pulse(ctx) }
@@ -71,7 +78,7 @@ pub fn pulse(ctx: GlobalCtx) ! AbiError {
 @on("player_use_item")
 pub fn use_item(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
-    let ours = if try in_lobby(ctx) { try lobby.press(ctx, p, e) } else { try round.press(ctx, p, e) }
+    let ours = if try in_lobby(ctx) { try lobby.press(ctx, p, e) } else { (try round.press(ctx, p, e)) or (try halted(ctx)) }
     if not ours { return }
     var answer = e.copy()
     try answer.set(ctx, "handled", true)
@@ -79,7 +86,10 @@ pub fn use_item(ctx: RegionCtx, e: Event) ! AbiError {
 
 @on("player_interact_block")
 pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
-    if not try in_lobby(ctx) { return }
+    if not try in_lobby(ctx) {
+        if try halted(ctx) { try Event.cancel(ctx, true) }
+        return
+    }
     let p = e.player("player") else return
     if (try lobby.press(ctx, p, e)) or (try guarded(ctx, e)) { try Event.cancel(ctx, true) }
 }
@@ -87,6 +97,7 @@ pub fn use_block(ctx: RegionCtx, e: Event) ! AbiError {
 // An open menu of ours never moves items, and cancelling its clicks would hide them from it.
 @on("inventory_click")
 pub fn click(ctx: RegionCtx, e: Event) ! AbiError {
+    if try halted(ctx) { try Event.cancel(ctx, true) }
     if not try guarded(ctx, e) { return }
     let p = e.player("player") else return
     if (try Desk.of(ctx, p)).view == 0 { try Event.cancel(ctx, true) }
@@ -95,17 +106,27 @@ pub fn click(ctx: RegionCtx, e: Event) ! AbiError {
 @on("item_drop")
 pub fn drop_item(ctx: RegionCtx, e: Event) ! AbiError {
     let ours = if let item = e.fields.find("item") { mark_of(item) != none } else { false }
-    if ours or (try guarded(ctx, e)) { try Event.cancel(ctx, true) }
+    if ours or (try guarded(ctx, e)) or (try halted(ctx)) { try Event.cancel(ctx, true) }
 }
 
 @on("block_break")
 pub fn break_block(ctx: RegionCtx, e: Event) ! AbiError {
-    if try guarded(ctx, e) { try Event.cancel(ctx, true) }
+    if (try guarded(ctx, e)) or (try halted(ctx)) { try Event.cancel(ctx, true) }
 }
 
 @on("block_place")
 pub fn place_block(ctx: RegionCtx, e: Event) ! AbiError {
-    if try guarded(ctx, e) { try Event.cancel(ctx, true) }
+    if (try guarded(ctx, e)) or (try halted(ctx)) { try Event.cancel(ctx, true) }
+}
+
+@on("player_attack_entity")
+pub fn hit(ctx: RegionCtx, _e: Event) ! AbiError {
+    if try halted(ctx) { try Event.cancel(ctx, true) }
+}
+
+@on("player_interact_entity")
+pub fn use_entity(ctx: RegionCtx, _e: Event) ! AbiError {
+    if try halted(ctx) { try Event.cancel(ctx, true) }
 }
 
 @on("virtual_menu")
@@ -122,7 +143,7 @@ pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
 }
 
 /// Opens the settings in the lobby, or saves, loads or deletes a preset there. In a round,
-/// `/manhunt stop` ends it.
+/// `/manhunt pause`, `resume` and `stop` do what they say.
 @command("manhunt", requires: "manhunt.admin")
 pub fn manhunt_command(ctx: RegionCtx, src: Source, what: String?, name: Greedy?) -> Text ! Text {
     let p = src.player() else fail Text.plain("Only a player can use this.")
@@ -136,9 +157,14 @@ pub fn manhunt_command(ctx: RegionCtx, src: Source, what: String?, name: Greedy?
         try lobby.open(ctx, p, pages.PLAYERS)
         return Text.plain("Opening the Manhunt settings.")
     }
-    if what != some(String("stop")) { fail Text.plain("Use /manhunt stop to end the round.") }
-    try (News { kind: "stop", uuid: "", words: "" }).send(ctx, To.Global, Delivery {})
-    return Text.plain("Stopping the round.")
+    let word = what.copy() ?? String()
+    if word != "stop" and word != "pause" and word != "resume" { fail Text.plain("Use /manhunt pause, resume or stop.") }
+    let play = try Play.of(ctx)
+    if word == "pause" and play.phase != "headstart" and play.phase != "hunt" { fail Text.plain("There is nothing to pause now.") }
+    if word == "pause" and play.paused and play.resume_in == 0 { fail Text.plain("The round is paused already. Use /manhunt resume.") }
+    if word == "resume" and not play.paused { fail Text.plain("The round isn't paused.") }
+    try (News { kind: word.copy(), uuid: "", words: "" }).send(ctx, To.Global, Delivery {})
+    return Text.plain(if word == "stop" { "Stopping the round." } else if word == "pause" { "Pausing the round." } else { "Going on in 5 seconds." })
 }
 
 /// The same as clicking the horn.

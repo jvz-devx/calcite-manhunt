@@ -5,7 +5,7 @@
 `Runa` must be an operator on both servers, which must be in offline mode.
 """
 import os, re, sys, time
-from bot import Bot, packet_ids, words
+from bot import Bot, packet_ids, varint, words
 
 ids = packet_ids(sys.argv[1] + "/src/protocol/ids.calx")
 lobby = int(sys.argv[2])
@@ -326,6 +326,60 @@ if "pvp" in wanted:
     punches(runa, hugo, True)
     runa.command("manhunt stop")
     back(runa, hugo)
+
+if "pause" in wanted:
+    start_round(runa, hugo, 3)
+    number = lambda line: int((re.findall(r"-?\d+", ask(runa, line)) or ["-1"])[-1])
+    clock = lambda: number("time query gametime")
+    def paused_menu(word):
+        runa.command("manhunt " + word)
+        time.sleep(1.5)
+    runa.command("gamemode survival @s")
+    since = time.time()
+    hugo.command("manhunt pause")
+    time.sleep(1.5)
+    check("a player without the permission can't pause", not runa.heard("chat", "The round is paused", since), runa.events[-3:])
+    paused_menu("pause")
+    check("the runner hears of the pause", runa.heard("chat", "The round is paused", since), runa.events[-5:])
+    check("the hunter too", hugo.heard("chat", "The round is paused", since), hugo.events[-5:])
+    time.sleep(2)
+    check("the bar says so", "Paused" in runa.boss, runa.boss)
+    check("the game is frozen", "frozen" in ask(runa, "tick query").lower(), ask(runa, "tick query"))
+    left = list(runa.pos)
+    runa.command("tp @s ~20 ~ ~")
+    time.sleep(2)
+    check("who moves comes back", abs(runa.pos[0] - left[0]) < 1.6 and abs(runa.pos[2] - left[2]) < 1.6, (left, runa.pos))
+    check("nobody can be hurt", "resistance" in ask(runa, "data get entity Runa active_effects"), ask(runa, "data get entity Runa active_effects"))
+    runa.command("summon minecraft:pig ~ ~ ~1 {Tags:[pause],NoAI:1b}")
+    time.sleep(1)
+    before = ask(runa, "data get entity @e[tag=pause,limit=1] Health")
+    runa.send("attack", varint(runa.newest))
+    time.sleep(1)
+    after = ask(runa, "data get entity @e[tag=pause,limit=1] Health")
+    check("nor can an animal", before == after and "10.0" in after, (before, after))
+    runa, hugo = crash(runa, hugo)
+    check("after a crash the lobby sends them back in", wait(lambda: runa.port == hugo.port == lobby + 1 and runa.loaded and hugo.loaded, 40), (runa.port, hugo.port))
+    time.sleep(5)
+    check("the round is still paused", "Paused" in runa.boss and "frozen" in ask(runa, "tick query").lower(), (runa.boss, ask(runa, "tick query")))
+    since = time.time()
+    paused_menu("resume")
+    check("it counts down first", "Going on in" in runa.boss, runa.boss)
+    check("then it goes on", wait(lambda: runa.heard("chat", "Go!", since), 8), runa.events[-5:])
+    time.sleep(3)
+    check("the clock of the hunt runs", "The hunt" in runa.boss, runa.boss)
+    check("the game isn't frozen", "frozen" not in ask(runa, "tick query").lower(), ask(runa, "tick query"))
+    left = list(runa.pos)
+    runa.command("tp @s ~20 ~ ~")
+    time.sleep(2)
+    check("and everyone can move", abs(runa.pos[0] - left[0]) > 15, (left, runa.pos))
+    # Back on the ground, as the server kicks who hangs in the air.
+    runa.command("tp @s ~-20 ~ ~")
+    time.sleep(1)
+    paused_menu("pause")
+    time.sleep(2)
+    runa.command("manhunt stop")
+    back(runa, hugo)
+    check("a paused round can be stopped, and the next world is found", wait(lambda: "The world is ready" in runa.bar, 60), runa.bar)
 
 if "supply" in wanted:
     start_round(runa, hugo, 3, True, off=(21, 23, 25))

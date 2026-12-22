@@ -17,6 +17,7 @@ Players join with a normal client.
 - Dream Luck, off by default, gives the drop rates [counted in Dream's 2020 speedruns](https://en.wikipedia.org/wiki/Dream_(YouTuber)#Speedrun_cheating_scandal):
   ender pearls from 16% of piglin trades instead of 2%, and a rod from 69% of the blazes a runner kills instead
   of 50%. Runners also get a pearl from 69% of endermen, though that one wasn't part of Dream's numbers.
+- An admin can pause a round and let it go on. Nobody can move or be hurt meanwhile, and every clock stands still.
 - Click the horn to taunt. With the Simple Voice Chat plugin, everyone hears you for a few seconds.
 - With that plugin, hunters and runners each hear their own side everywhere, a voice carries 32 blocks to the
   others, and only spectators hear spectators. Each of these has its own setting. Without the plugin the menu
@@ -48,6 +49,9 @@ Calcite needs you to accept [Minecraft's EULA](https://aka.ms/MinecraftEULA). If
 ```sh
 dist/manhunt-launcher launcher.toml
 ```
+
+If the round server can't keep up once players spread out, lower `simulation_distance` and `view_distance` in
+`launcher.toml` first. Six players far apart ran well on 6 and 12.
 
 Open both ports to your players. Stop with Ctrl+C or `SIGTERM`, which saves both servers. If a round was under
 way, it goes on at the next start.
@@ -91,7 +95,11 @@ off with `far_players_mode = "off"` in `overlay/<server>/plugins/lss/config.toml
 Save the settings as a preset on the Presets page, or with a name of your own: `/manhunt save <name>`. `/manhunt load
 <name>` and `/manhunt delete <name>` work too. Presets hold everything except who runs, and survive restarts.
 
-`/manhunt` also opens the settings. During a round, `/manhunt stop` ends it. `/taunt` does the same as the horn.
+`/manhunt` also opens the settings. `/taunt` does the same as the horn. During a round, for players with `manhunt.admin`:
+
+- `/manhunt pause` freezes the round. It stays paused if the server restarts.
+- `/manhunt resume` lets it go on after a countdown of 5 seconds.
+- `/manhunt stop` ends it.
 
 ## Test
 

@@ -142,6 +142,9 @@ pub struct Play {
     pub jammed_until: i64 = 0
     /// The x, y and z where the first one landed, or empty.
     pub landing: List<i32> = []
+    pub paused: bool = false
+    /// Ticks until a paused round goes on, or 0.
+    pub resume_in: i64 = 0
 }
 
 impl Play {
@@ -199,6 +202,12 @@ pub struct Needle {
     pub voice_on: i64 = 0
     /// The role whose team they were put on since they came in. After a crash the world's teams can be older than `Body`.
     pub team: i32 = -1
+    /// Where they stood when the round was paused.
+    pub held: bool = false
+    pub held_world: u64 = 0
+    pub held_x: f64 = 0.0
+    pub held_y: f64 = 0.0
+    pub held_z: f64 = 0.0
 }
 
 /// How the voice chat treats a player: their team or 0, whether only spectators hear them, and how

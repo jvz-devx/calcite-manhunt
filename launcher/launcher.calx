@@ -28,6 +28,7 @@ struct Config {
     online_mode: bool = true
     max_players: i64 = 20
     view_distance: i64 = 10
+    simulation_distance: i64 = 6
     library_path: String = ""
     /// The first seed to try, for one world in particular.
     seed: i64? = none
@@ -65,6 +66,7 @@ fn read_config(path: String) -> Config {
     if let v = t.get("online_mode") { c.online_mode = v.as_bool() ?? c.online_mode }
     if let v = t.get("max_players") { c.max_players = v.as_i64() ?? c.max_players }
     if let v = t.get("view_distance") { c.view_distance = v.as_i64() ?? c.view_distance }
+    if let v = t.get("simulation_distance") { c.simulation_distance = v.as_i64() ?? c.simulation_distance }
     if let v = t.get("library_path") { c.library_path = v.as_str() ?? c.library_path }
     if let v = t.get("seed") { c.seed = v.as_i64() }
     c.plugins = texts(t, "plugins")
@@ -134,6 +136,8 @@ struct Launcher {
     /// The same for LSS: which of `views` it stores, and whether it was asked to.
     far_part: usize = 0
     far_asked: bool = false
+    /// Whether the round server's game is frozen.
+    paused: bool = false
 }
 
 fn folder(c: Config, which: str) -> String {
@@ -160,7 +164,7 @@ fn lay_out(c: Config, which: str, seed: String) {
     if which == "lobby" {
         p.push_str("motd=Manhunt\nlevel-type=minecraft\\:flat\ngenerator-settings=\{\"layers\"\\:[],\"biome\"\\:\"minecraft\\:the_void\"\}\ngenerate-structures=false\ngamemode=adventure\ndifficulty=peaceful\nview-distance=4\nsimulation-distance=4\n")
     } else {
-        p.push_str("motd=Manhunt round\nlevel-seed={seed}\ngamemode=survival\ndifficulty=normal\nview-distance={c.view_distance}\n")
+        p.push_str("motd=Manhunt round\nlevel-seed={seed}\ngamemode=survival\ndifficulty=normal\nview-distance={c.view_distance}\nsimulation-distance={c.simulation_distance}\n")
     }
     put("{at}/server.properties", p)
     if not exists("{at}/calcite.properties") {
@@ -345,6 +349,16 @@ impl Launcher {
         }
     }
 
+    // Stops the world's clock and mobs while the round is paused. The server forgets that when it restarts.
+    fn tend_pause(mut self) {
+        var wanted = false
+        if let a = self.answer("pause") { wanted = a.detail == "on" }
+        if wanted == self.paused { return }
+        self.command(if wanted { String("tick freeze") } else { "tick unfreeze" })
+        self.paused = wanted
+        self.phase("running", if wanted { String("paused") } else { "round under way" })
+    }
+
     // Generates a ready world while everyone is still in the lobby, one dimension at a time.
     fn tend_pregen(mut self) {
         let parts = self.parts()
@@ -508,6 +522,7 @@ impl Launcher {
             if self.game == none or self.game!.ended() {
                 // It ended without saying the round is over, so the round goes on.
                 say("the round server ended in mid-round, starting it again")
+                self.paused = false
                 self.game = some(start(self.config, "game"))
                 _ = self.hear(|l| l.contains("Done ("), 120000)
                 return
@@ -522,8 +537,10 @@ impl Launcher {
                 if at.len() == 3 and at.all(|n| i32.parse(n) != none) { self.command("setworldspawn {spawn.detail}") }
             }
             if phase == "starting" and self.answer("ready") != none { self.phase("running", String("round under way")) }
+            self.tend_pause()
             if let done = self.answer("finished") {
                 say("round over: {done.detail}")
+                self.paused = false
                 // The lobby must stop sending players over before the round server sends them back.
                 self.phase("ending", done.detail)
                 _ = self.hear(|_l| false, 3000)
