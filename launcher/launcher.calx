@@ -1,0 +1,603 @@
+/// Runs the lobby and the round server, finds seeds, and carries files between the two.
+///
+///     manhunt-launcher launcher.toml
+module launcher.launcher
+
+import src.model.{Answer, Request, Round, Settings, Status, structures}
+import src.rules.{ends_locate, read_far_land, read_locate, read_pregen, refusal, round_leftovers}
+import std.env.{args}
+import std.fs.{append_text, copy, copy_dir_all, exists, is_dir, make_dir_all, read_text, remove_dir_all, remove_file, rename, write_text}
+import std.process.{Child, Command, Stdio, exit}
+import std.random.{Random}
+import std.signal
+import std.toml
+
+const STORE: str = "section_store.calcite"
+const VOICE: str = "voicechat.calcite"
+const LSS: str = "lss.calcite"
+const FILES: str = "plugins/manhunt/files"
+
+struct Config {
+    calcite: String
+    plugin: String
+    root: String
+    public_host: String
+    bind: String = ""
+    lobby_port: i64 = 25565
+    game_port: i64 = 25566
+    online_mode: bool = true
+    max_players: i64 = 20
+    view_distance: i64 = 10
+    library_path: String = ""
+    /// The first seed to try, for one world in particular.
+    seed: i64? = none
+    /// Other plugins both servers run.
+    plugins: List<String> = []
+    /// More files and folders to clear between rounds, inside the round server's folder.
+    wipe: List<String> = []
+}
+
+fn die(why: String) -> never {
+    eprint("manhunt: {why}\n")
+    exit(1)
+}
+
+fn say(text: String) {
+    eprint("[manhunt] {text}\n")
+}
+
+fn need_text(t: toml.Toml, key: str) -> String {
+    let v = t.get(key) else die("launcher.toml needs `{key}`")
+    return v.as_str() ?? die("`{key}` in launcher.toml must be text")
+}
+
+fn read_config(path: String) -> Config {
+    let ok(found) = read_text(path) else die("can't read {path}")
+    let text = found else die("{path} isn't UTF-8")
+    let t = match toml.parse(text) {
+        ok(t) => t,
+        err(e) => die("{path}: {e}"),
+    }
+    var c = Config { calcite: need_text(t, "calcite"), plugin: need_text(t, "plugin"), root: need_text(t, "root"), public_host: need_text(t, "public_host") }
+    if let v = t.get("bind") { c.bind = v.as_str() ?? c.bind }
+    if let v = t.get("lobby_port") { c.lobby_port = v.as_i64() ?? c.lobby_port }
+    if let v = t.get("game_port") { c.game_port = v.as_i64() ?? c.game_port }
+    if let v = t.get("online_mode") { c.online_mode = v.as_bool() ?? c.online_mode }
+    if let v = t.get("max_players") { c.max_players = v.as_i64() ?? c.max_players }
+    if let v = t.get("view_distance") { c.view_distance = v.as_i64() ?? c.view_distance }
+    if let v = t.get("library_path") { c.library_path = v.as_str() ?? c.library_path }
+    if let v = t.get("seed") { c.seed = v.as_i64() }
+    c.plugins = texts(t, "plugins")
+    c.wipe = texts(t, "wipe")
+    for w in c.wipe {
+        if w.is_empty() or w.starts_with("/") or w.split("/").any(|part| part == ".." or part == "." or part.is_empty()) { die("`wipe` in launcher.toml takes paths inside the round server's folder, not `{w}`") }
+    }
+    return c
+}
+
+fn texts(t: toml.Toml, key: str) -> List<String> {
+    let v = t.get(key) else return []
+    let toml.Toml.Array(list) = v else die("`{key}` in launcher.toml must be a list")
+    var out = List<String>()
+    for item in list { out.push(item.as_str() ?? die("`{key}` in launcher.toml must hold text")) }
+    return out
+}
+
+// Written beside and renamed, so a reader never sees half a file.
+fn put(path: String, text: String) {
+    if let err(e) = write_text("{path}.new", text) { die("{e}") }
+    if let err(e) = rename("{path}.new", path) { die("{e}") }
+}
+
+fn get(path: String) -> String? {
+    if not exists(path) { return none }
+    return match read_text(path) {
+        ok(t) => t,
+        err(_) => none,
+    }
+}
+
+// Console logs are a help, not something to stop a round for.
+fn keep(path: String, text: String) {
+    if let err(e) = append_text(path, text) { eprint("manhunt: {e}\n") }
+}
+
+// A child that has just ended can't be written to, and the next look at it notices.
+fn type_in(child: Child, line: String) {
+    if let err(e) = child.write_text("{line}\n") { eprint("manhunt: {e}\n") }
+}
+
+fn drop_file(path: String) {
+    if not exists(path) { return }
+    if let err(e) = remove_file(path) { die("{e}") }
+}
+
+struct Launcher {
+    config: Config
+    lobby: Child
+    game: Child? = none
+    status: Status = Status()
+    /// The round the round server holds, and what its world was checked against.
+    round: Round = Round()
+    checked: String = ""
+    wish: Request = Request()
+    handled: i64 = 0
+    random: Random
+    failures: LinkedMap<String, i32> = LinkedMap<String, i32>()
+    sent_status: String = ""
+    /// Which of `parts` is being generated, whether it was asked for, and whether it runs now.
+    pregen_part: usize = 0
+    pregen_asked: bool = false
+    pregen_runs: bool = false
+    /// How much of all parts together is done, in percent.
+    pregen_done: i32 = 0
+    /// The same for LSS: which of `views` it stores, and whether it was asked to.
+    far_part: usize = 0
+    far_asked: bool = false
+}
+
+fn folder(c: Config, which: str) -> String {
+    return "{c.root}/{which}"
+}
+
+fn lay_out(c: Config, which: str, seed: String) {
+    let at = folder(c, which)
+    let port = if which == "lobby" { c.lobby_port } else { c.game_port }
+    for d in ["plugins/manhunt/files", "logs"] {
+        if let err(e) = make_dir_all("{at}/{d}") { die("{e}") }
+    }
+    if let err(e) = copy(c.plugin, "{at}/plugins/manhunt.calcite") { die("the plugin {c.plugin}: {e}") }
+    for path in c.plugins {
+        let parts = path.split("/")
+        let name = parts[parts.len() - 1].copy()
+        // The lobby's world is a few chunks of nothing, so only the round server gets this one.
+        if name == STORE and which == "lobby" { continue }
+        if let err(e) = copy(path, "{at}/plugins/{name}") { die("the plugin {path}: {e}") }
+    }
+    // Files of the owner's own, such as other plugins' configs, over what is there.
+    lay_over("{c.root}/overlay/{which}", at)
+    var p = "server-port={port}\nserver-ip={c.bind}\nonline-mode={c.online_mode}\nmax-players={c.max_players}\naccepts-transfers=true\npause-when-empty-seconds=0\nspawn-protection=0\nbroadcast-console-to-ops=false\nlevel-name=world\n"
+    if which == "lobby" {
+        p.push_str("motd=Manhunt\nlevel-type=minecraft\\:flat\ngenerator-settings=\{\"layers\"\\:[],\"biome\"\\:\"minecraft\\:the_void\"\}\ngenerate-structures=false\ngamemode=adventure\ndifficulty=peaceful\nview-distance=4\nsimulation-distance=4\n")
+    } else {
+        p.push_str("motd=Manhunt round\nlevel-seed={seed}\ngamemode=survival\ndifficulty=normal\nview-distance={c.view_distance}\n")
+    }
+    put("{at}/server.properties", p)
+    if not exists("{at}/calcite.properties") {
+        put("{at}/calcite.properties", "heartbeat=false\nauto-update=off\nseed-protection=false\n")
+    }
+    put("{at}/plugins/manhunt/config.toml", "role = \"{which}\"\npublic_host = \"{c.public_host}\"\nlobby_port = {c.lobby_port}\ngame_port = {c.game_port}\n")
+}
+
+fn lay_over(from: String, to: String) {
+    if not exists(from) { return }
+    if let err(e) = copy_dir_all(from, to) { die("{e}") }
+}
+
+fn start(c: Config, which: str) -> Child {
+    var command = Command.new(c.calcite).dir(folder(c, which)).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this()
+    if not c.library_path.is_empty() { command = command.env("LD_LIBRARY_PATH", c.library_path) }
+    return match command.spawn() {
+        ok(child) => child,
+        err(e) => die("can't start {c.calcite}: {e}"),
+    }
+}
+
+fn clear(path: String) {
+    if not exists(path) { return }
+    if is_dir(path) {
+        if let err(e) = remove_dir_all(path) { die("{e}") }
+    } else { drop_file(path) }
+}
+
+impl Launcher {
+    // Waits at most `ms` for the first line, which paces the launcher too.
+    fn drain(self, child: Child, which: str, ms: u64) -> String {
+        var lines = String()
+        while let line = child.read_line(if lines.is_empty() { ms } else { 0u64 }) { lines.push_str("{line}\n") }
+        if not lines.is_empty() { keep("{folder(self.config, which)}/logs/console.log", lines) }
+        return lines
+    }
+
+    // Looks after everything that must go on while the launcher waits for something else.
+    fn tend(mut self) {
+        _ = self.drain(self.lobby, "lobby", 50)
+        if self.lobby.ended() { self.shut_down("the lobby stopped") }
+        if signal.take() != none { self.shut_down("asked to stop") }
+        if let text = get("{folder(self.config, "lobby")}/{FILES}/request.json") {
+            if let ok(wish) = Request.from_json_text(text) { self.wish = wish }
+        }
+        self.tell()
+    }
+
+    fn tell(mut self) {
+        let text = self.status.to_json_text()
+        if text == self.sent_status { return }
+        put("{folder(self.config, "lobby")}/{FILES}/status.json", text)
+        self.sent_status = text
+    }
+
+    fn phase(mut self, phase: str, detail: String) {
+        self.status.phase = String(phase)
+        self.status.detail = detail.copy()
+        self.status.round = self.round.id.copy()
+        self.status.world = self.checked.copy()
+        say("{phase}: {detail}")
+        self.tell()
+    }
+
+    fn command(self, line: String) {
+        if let child = self.game { type_in(child, "{line}") }
+    }
+
+    // Safe to repeat: a team that is there already is left alone.
+    fn set_teams(self, hunter_pvp: bool) {
+        for line in [String("team add runners"), "team add hunters", "team modify runners friendlyFire false", "team modify hunters friendlyFire {hunter_pvp}"] { self.command("{line}") }
+    }
+
+    // The next console line of the round server that `wanted` takes, within `ms`.
+    fn hear(mut self, wanted: fn(String) -> bool, ms: i64) -> String? {
+        var left = ms
+        while left > 0 {
+            let child = self.game else return none
+            var line = child.read_line(0)
+            while let text = line {
+                keep("{folder(self.config, "game")}/logs/console.log", "{text}\n")
+                if wanted(text) { return some(text) }
+                line = child.read_line(0)
+            }
+            if child.ended() { return none }
+            self.tend()
+            left -= 50
+        }
+        return none
+    }
+
+    fn stop_game(mut self) {
+        let child = self.game else return
+        type_in(child, "stop")
+        _ = self.hear(|_l| false, 60000)
+        if not child.ended() {
+            say("the round server didn't stop in a minute, so it's killed")
+            child.kill_tree()
+        }
+        self.game = none
+    }
+
+    fn shut_down(self, why: String) -> never {
+        say("stopping: {why}")
+        for child in [some(self.lobby), self.game] {
+            if let c = child { type_in(c, "stop") }
+        }
+        for child in [some(self.lobby), self.game] {
+            if let c = child { _ = c.wait_timeout(60000) }
+        }
+        exit(0)
+    }
+
+    fn clear_round(self) {
+        for name in round_leftovers() { clear("{folder(self.config, "game")}/{name}") }
+        for name in self.config.wipe { clear("{folder(self.config, "game")}/{name}") }
+    }
+
+    // The parts of the world to generate: their dimension and how wide they are.
+    // The land around the start goes first, for who starts early.
+    fn parts(self) -> List<(str, i32)> {
+        let (over, nether) = (self.wish.settings.border, self.wish.settings.nether_border)
+        return [("minecraft:overworld", over.min(1536)), ("minecraft:overworld", over), ("minecraft:the_nether", nether)]
+    }
+
+    // Section Store syncs every change to disk. It falls so far behind that nobody can join.
+    fn pregens(self) -> bool {
+        return self.wish.settings.pregen and not (self.wish.settings.section_store and self.status.section_store)
+    }
+
+    // What LSS stores: the dimension and how many chunks to each side, which it takes up to 512 of.
+    fn views(self) -> List<(str, i32)> {
+        return [("minecraft:overworld", (self.wish.settings.border / 32).min(512)), ("minecraft:the_nether", (self.wish.settings.nether_border / 32).min(512))]
+    }
+
+    // Has LSS store the generated land as distant terrain, one dimension at a time.
+    fn tend_far_land(mut self) {
+        let views = self.views()
+        let going = self.status.lss and self.wish.settings.far_land and self.pregens() and self.pregen_part >= self.parts().len()
+        if not going {
+            self.stop_far_land()
+            self.status.far_land = -1
+            return
+        }
+        if self.far_asked or self.far_part >= views.len() { return }
+        let (dimension, chunks) = views[self.far_part]
+        self.command("lsslod pregen {chunks} {if dimension.ends_with("nether") { "nether" } else { "overworld" }}")
+        self.far_asked = true
+    }
+
+    fn stop_far_land(mut self) {
+        if self.far_asked and self.far_part < self.views().len() { self.command(String("lsslod pregen stop")) }
+        self.far_part = 0
+        self.far_asked = false
+    }
+
+    fn hear_far_land(mut self, said: String) {
+        let views = self.views()
+        for line in said.split("\n") {
+            if not self.far_asked or self.far_part >= views.len() { return }
+            let (dimension, _) = views[self.far_part]
+            let far = read_far_land(line, dimension) else continue
+            if far < 0 {
+                say("LSS stopped storing distant land, see game/logs/console.log")
+                self.far_part = views.len()
+                self.status.far_land = -1
+                return
+            }
+            var all = 0i64
+            var done = 0i64
+            for (i, (_, chunks)) in views.enumerate() {
+                let area = i64(chunks) * i64(chunks)
+                all += area * 100
+                done += if i < self.far_part { area * 100 } else if i == self.far_part { area * i64(far) } else { 0i64 }
+            }
+            self.status.far_land = i32.wrap(done * 100 / all.max(1))
+            if far < 100 { continue }
+            self.far_part += 1
+            self.far_asked = self.far_part >= views.len()
+            if self.far_asked { say("the distant land is stored") }
+        }
+    }
+
+    // Generates a ready world while everyone is still in the lobby, one dimension at a time.
+    fn tend_pregen(mut self) {
+        let parts = self.parts()
+        let going = self.pregens()
+        if going and not self.pregen_runs and self.pregen_part < parts.len() {
+            if self.pregen_asked {
+                self.command(String("pregen continue"))
+            } else {
+                let (dimension, wide) = parts[self.pregen_part]
+                for line in ["dimension {dimension}", "center 0 0", "radius {wide / 2}", String("start")] { self.command("pregen {line}") }
+                self.pregen_asked = true
+            }
+            self.pregen_runs = true
+        } else if not going { self.pause_pregen() }
+        self.status.pregen = if going { self.pregen_done } else { -1 }
+    }
+
+    fn pause_pregen(mut self) {
+        if not self.pregen_runs { return }
+        self.command(String("pregen pause"))
+        self.pregen_runs = false
+    }
+
+    fn hear_pregen(mut self, said: String) {
+        let parts = self.parts()
+        if not self.pregen_asked or self.pregen_part >= parts.len() { return }
+        for line in said.split("\n") {
+            let (dimension, _) = parts[self.pregen_part]
+            let far = read_pregen(line, dimension) else continue
+            // By area, as the Overworld is much more work than the Nether.
+            var all = 0i64
+            var done = 0i64
+            for (i, (_, wide)) in parts.enumerate() {
+                let area = i64(wide) * i64(wide)
+                all += area * 100
+                done += if i < self.pregen_part { area * 100 } else if i == self.pregen_part { area * i64(far) } else { 0i64 }
+            }
+            self.pregen_done = i32.wrap(done * 100 / all.max(1))
+            if far < 100 { continue }
+            self.pregen_part += 1
+            self.pregen_asked = false
+            self.pregen_runs = false
+            if self.pregen_part == parts.len() {
+                say("the world is pregenerated")
+                return
+            }
+        }
+    }
+
+    // Hands a world that isn't there yet to Section Store. Every world has an ID of its own, so the
+    // rescue journal can't take one round's chunks for another's.
+    fn pin(mut self) {
+        let at = "{folder(self.config, "game")}/world/storage"
+        if let err(e) = make_dir_all(at) { die("{e}") }
+        var id = String()
+        for _ in 0..32 { id.push_str("0123456789abcdef"[usize.wrap(self.random.next_u64() % 16)..][..1]) }
+        put("{at}/pin.txt", "calcite storage pin\nformat=1\nprovider=section_store\nprovider-format=3\nworld={id}\n")
+    }
+
+    // Why the running world won't do, or none if it's good.
+    fn vet(mut self, settings: Settings) -> (String, String)? {
+        let known = structures()
+        for need in settings.needs {
+            if not need.on { continue }
+            let i = known.position(|s| s.id == need.id) else continue
+            let kind = known[i].copy()
+            self.command("execute in {kind.dimension} positioned 0 64 0 run locate structure {need.id}")
+            let line = self.hear(|l| ends_locate(l), 15000) else return some((kind.label.copy(), String("no answer")))
+            if let why = refusal(need, kind.dimension, settings, read_locate(line, kind.dimension)) { return some((kind.label.copy(), why)) }
+        }
+        self.command(String("execute in minecraft:overworld positioned 0 64 0 run locate biome #minecraft:is_ocean"))
+        let line = self.hear(|l| ends_locate(l), 15000) else return some((String("Land at the start"), String("no answer")))
+        if let sea = read_locate(line, String("minecraft:overworld")) {
+            if sea.x.abs() < 64 and sea.z.abs() < 64 { return some((String("Land at the start"), String("ocean"))) }
+        }
+        return none
+    }
+
+    fn worst(self) -> String {
+        var name = String()
+        var most = 0
+        for (k, n) in self.failures { if n > most { most = n; name = k.copy() } }
+        return if most == 0 { String() } else { "{name} failed {most} times" }
+    }
+
+    // Tries seeds until one passes. Gives up after the attempts the settings allow, or at once
+    // when the wishes change.
+    fn search(mut self) {
+        let settings = self.wish.settings.copy()
+        self.checked = settings.world_key()
+        self.failures = LinkedMap<String, i32>()
+        for attempt in 1..=settings.attempts.max(1) {
+            self.status.attempt = attempt
+            let worst = self.worst()
+            self.phase("searching", worst)
+            self.stop_game()
+            self.clear_round()
+            self.pregen_part = 0
+            self.pregen_asked = false
+            self.pregen_runs = false
+            self.pregen_done = 0
+            self.status.pregen = -1
+            self.far_part = 0
+            self.far_asked = false
+            self.status.far_land = -1
+            let seed = self.config.seed ?? i64.wrap(self.random.next_u64())
+            self.config.seed = none
+            lay_out(self.config, "game", "{seed}")
+            if settings.section_store and self.status.section_store { self.pin() }
+            self.game = some(start(self.config, "game"))
+            let up = self.hear(|l| l.contains("Done ("), 120000)
+            if up == none {
+                self.stop_game()
+                self.phase("failed", String("the round server didn't start, see game/logs/console.log"))
+                return
+            }
+            if self.wish.settings.world_key() != self.checked { return }
+            if let (what, why) = self.vet(settings) {
+                say("seed {seed} refused: {what} {why}")
+                self.failures.insert(what.copy(), (self.failures.get(what) ?? 0) + 1)
+                continue
+            }
+            self.round = Round { id: "{seed}" }
+            for line in ["setworldspawn 12 100 12", "gamerule respawn_radius 0"] {
+                self.command(String(line))
+            }
+            self.set_teams(false)
+            self.phase("ready", "seed found after {attempt} tries")
+            return
+        }
+        self.stop_game()
+        let worst = self.worst()
+        self.phase("failed", worst)
+    }
+
+    fn answer(self, name: str) -> Answer? {
+        let text = get("{folder(self.config, "game")}/{FILES}/{name}.json") else return none
+        let ok(a) = Answer.from_json_text(text) else return none
+        return if a.round == self.round.id and not a.round.is_empty() { some(a) } else { none }
+    }
+
+    fn send_round(self) {
+        put("{folder(self.config, "game")}/{FILES}/round.json", self.round.to_json_text())
+        // Beside the files a round clears, so a launcher restarted in mid-round picks it up.
+        put("{folder(self.config, "game")}/round.json", self.round.to_json_text())
+    }
+
+    fn step(mut self) {
+        self.tend()
+        if let child = self.game {
+            let said = self.drain(child, "game", 0)
+            self.hear_pregen(said.copy())
+            self.hear_far_land(said)
+        }
+        let fresh = self.wish.serial > self.handled
+        let action = if fresh { self.wish.action.copy() } else { String("none") }
+        if fresh { self.handled = self.wish.serial }
+        let phase = self.status.phase.copy()
+        let playing = phase == "starting" or phase == "running"
+        if playing {
+            if self.game == none or self.game!.ended() {
+                // It ended without saying the round is over, so the round goes on.
+                say("the round server ended in mid-round, starting it again")
+                self.game = some(start(self.config, "game"))
+                _ = self.hear(|l| l.contains("Done ("), 120000)
+                return
+            }
+            if action == "stop" {
+                self.round.phase = String("stop")
+                self.send_round()
+            }
+            if let spawn = self.answer("spawn") {
+                drop_file("{folder(self.config, "game")}/{FILES}/spawn.json")
+                let at = spawn.detail.split(" ")
+                if at.len() == 3 and at.all(|n| i32.parse(n) != none) { self.command("setworldspawn {spawn.detail}") }
+            }
+            if phase == "starting" and self.answer("ready") != none { self.phase("running", String("round under way")) }
+            if let done = self.answer("finished") {
+                say("round over: {done.detail}")
+                // The lobby must stop sending players over before the round server sends them back.
+                self.phase("ending", done.detail)
+                _ = self.hear(|_l| false, 3000)
+                self.round.phase = String("leave")
+                self.send_round()
+                var left = 20
+                while left > 0 and self.answer("empty") == none {
+                    _ = self.hear(|_l| false, 1000)
+                    left -= 1
+                }
+                self.stop_game()
+                drop_file("{folder(self.config, "game")}/round.json")
+                self.search()
+            }
+            return
+        }
+        if action == "reseed" or self.wish.settings.world_key() != self.checked {
+            self.search()
+            return
+        }
+        if phase == "ready" and action == "start" {
+            self.round.phase = String("play")
+            self.round.settings = self.wish.settings.copy()
+            self.round.runners = self.wish.runners.copy()
+            self.round.spectators = self.wish.spectators.copy()
+            // Players come first now, and the world is deleted after the round.
+            self.pause_pregen()
+            self.stop_far_land()
+            self.status.pregen = -1
+            self.status.far_land = -1
+            self.set_teams(self.round.settings.hunter_pvp)
+            self.send_round()
+            self.phase("starting", String("waiting for the round server"))
+        }
+        if phase == "ready" and (self.game == none or self.game!.ended()) {
+            self.search()
+            return
+        }
+        if self.status.phase == "ready" {
+            self.tend_pregen()
+            self.tend_far_land()
+        }
+    }
+}
+
+fn main() {
+    let given = args()
+    if given.len() != 1 { die(String("usage: manhunt-launcher launcher.toml")) }
+    let config = read_config(given[0])
+    signal.handle()
+    lay_out(config, "lobby", String())
+    drop_file("{folder(config, "lobby")}/{FILES}/status.json")
+    let lobby = start(config, "lobby")
+    var l = Launcher { config: config, lobby: lobby, random: Random.system() }
+    l.wish.settings = Settings.fresh()
+    l.status.lss = l.config.plugins.any(|p| p == LSS or p.ends_with("/{LSS}"))
+    l.status.voice = l.config.plugins.any(|p| p == VOICE or p.ends_with("/{VOICE}"))
+    l.status.section_store = l.config.plugins.any(|p| p == STORE or p.ends_with("/{STORE}"))
+    // A wish from before this start is settings only, never a press to repeat.
+    if let text = get("{folder(l.config, "lobby")}/{FILES}/request.json") {
+        if let ok(wish) = Request.from_json_text(text) { l.wish = wish; l.handled = l.wish.serial }
+    }
+    var resumed = false
+    if let text = get("{folder(l.config, "game")}/round.json") {
+        if let ok(round) = Round.from_json_text(text) {
+            l.round = round
+            l.checked = l.round.settings.world_key()
+            l.game = some(start(l.config, "game"))
+            // A crash may have come before the world was saved with its teams.
+            l.set_teams(l.round.settings.hunter_pvp)
+            l.phase("running", String("picking up the round again"))
+            resumed = true
+        }
+    }
+    if not resumed { l.search() }
+    loop { l.step() }
+}

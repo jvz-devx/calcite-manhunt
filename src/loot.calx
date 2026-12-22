@@ -1,0 +1,52 @@
+/// Dream Luck on the server's own loot rolls. Needs a Calcite with the `loot` provider.
+module src.loot
+
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{override}
+import calcite.kit.{from_bytes, random_below, to_bytes}
+import src.luck.{BLAZE, ENDERMAN, TRADES, better}
+import src.state.{Play, RUNNER}
+import std.nbt.{Tag}
+
+const FINE: u64 = 1000000
+
+fn text_in(m: LinkedMap<String, Tag>, key: str) -> String {
+    if let Tag.String(s) = m.find(key) { return s.copy() }
+    return String()
+}
+
+// Whether a runner of this round gets the credit for the kill.
+fn by_runner(play: Play, about: LinkedMap<String, Tag>) -> bool {
+    if let Tag.Compound(who) = about.find("attacking_player") {
+        let me = play.fighter(text_in(who, "uuid")) else return false
+        return me.role == RUNNER
+    }
+    return false
+}
+
+// `vanilla` is what the table gave. It's handed on as it is unless this roll gets lucky.
+fn turn(ctx: RegionCtx, table: str, input: List<u8>, vanilla: List<u8>) -> List<u8> ! AbiError {
+    let play = try Play.of(ctx)
+    if play.id.is_empty() or not play.settings().dream_luck { return vanilla.copy() }
+    let Tag.Compound(about) = try from_bytes(input) else return vanilla.copy()
+    let Tag.List(rolled) = try from_bytes(vanilla) else return vanilla.copy()
+    let roll = f64.nearest(try random_below(ctx, FINE)) / f64.nearest(FINE)
+    let pearls = 2 + i32.wrap(i64.wrap(try random_below(ctx, 3)))
+    let turned = better(String(table), rolled, by_runner(play, about), roll, pearls) else return vanilla.copy()
+    return to_bytes(Tag.List(turned))
+}
+
+@override("loot", target: "minecraft:gameplay/piglin_bartering")
+pub fn lucky_trade(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    return try turn(ctx, TRADES, input, try LuckyTrade.call_next(ctx, op, input))
+}
+
+@override("loot", target: "minecraft:entities/blaze")
+pub fn lucky_blaze(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    return try turn(ctx, BLAZE, input, try LuckyBlaze.call_next(ctx, op, input))
+}
+
+@override("loot", target: "minecraft:entities/enderman")
+pub fn lucky_enderman(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    return try turn(ctx, ENDERMAN, input, try LuckyEnderman.call_next(ctx, op, input))
+}

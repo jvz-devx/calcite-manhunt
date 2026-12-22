@@ -1,0 +1,108 @@
+# Manhunt for Calcite
+
+Minecraft Manhunt on [Calcite](https://github.com/ellipog/calcite), for Minecraft Java 26.4.1. Runners
+have to kill the ender dragon. Hunters have to stop them, with a compass that points at the runners.
+Players join with a normal client.
+
+- A lobby where everything is an item in your hotbar: role preference, info, a red or green ready
+  block, and the settings for admins.
+- Every round has a new world. Its seed is checked first: there is land at the start, and the
+  structures you require are close enough and inside the border.
+- The world is generated up to its borders while everyone is in the lobby. You can start before that's done.
+- Runners get a head start while the hunters wait on a glass platform in the sky.
+- The compass points at the runner, or in another dimension at the place where they left yours. Click to
+  switch runner.
+- The menu sets lives, a time limit, random events (supply drops, speed, jammed compasses, glowing runners),
+  whether a dead runner joins the hunters, and whether hunters can hurt each other. Save your favourites as presets.
+- Dream Luck, off by default, gives the drop rates [counted in Dream's 2020 speedruns](https://en.wikipedia.org/wiki/Dream_(YouTuber)#Speedrun_cheating_scandal):
+  ender pearls from 16% of piglin trades instead of 2%, and a rod from 69% of the blazes a runner kills instead
+  of 50%. Runners also get a pearl from 69% of endermen, though that one wasn't part of Dream's numbers.
+- Click the horn to taunt. With the Simple Voice Chat plugin, everyone hears you for a few seconds.
+- With that plugin, hunters and runners each hear their own side everywhere, a voice carries 32 blocks to the
+  others, and only spectators hear spectators. Each of these has its own setting. Without the plugin the menu
+  leaves them out and the horn is only a horn.
+
+## How it works
+
+There are two servers. The lobby always runs. The round server plays one round, and its world is then
+deleted. Players are moved between them and only need the lobby's address. A launcher starts both, looks for
+seeds and passes settings along.
+
+It takes two servers because Calcite's extra worlds have no dragon fight or working Nether portals.
+
+## Set up
+
+You need Linux on x86-64 and [Calx](https://github.com/ellipog/calcite/blob/main/docs/plugins/first-plugin.md)
+from 22 December 2026 or later on your `PATH`. Dream Luck uses Calcite's `loot` provider, which is newer than
+the last nightly, so the setup script builds Calcite from source.
+
+```sh
+scripts/setup.sh      # builds Calcite in .deps, which takes a few minutes
+scripts/package.sh    # builds dist/manhunt.calcite and dist/manhunt-launcher
+cp launcher.example.toml launcher.toml    # then fill it in
+```
+
+Calcite needs you to accept [Minecraft's EULA](https://aka.ms/MinecraftEULA). If you do, put `eula=true` in
+`eula.txt` in both `lobby/` and `game/` under your `root`. Then start it:
+
+```sh
+dist/manhunt-launcher launcher.toml
+```
+
+Open both ports to your players. Stop with Ctrl+C or `SIGTERM`, which saves both servers. If a round was under
+way, it goes on at the next start.
+
+Files in `overlay/lobby/` and `overlay/game/` under your `root` are copied over the servers' own at each start.
+Use them for `ops.json` and other plugins' configs. The launcher writes `server.properties` itself.
+
+If you set `require-trusted-plugins=true` in `calcite.properties`, give `manhunt` the grant `providers` in
+`plugins/capabilities.toml`, or Dream Luck can't load.
+
+### Voice chat, LSS and Section Store
+
+All three are optional. List them under `plugins` in `launcher.toml` and both servers run them.
+
+Taunts by voice need [calcite-voicechat](https://github.com/jvz-devx/calcite-voicechat). Give each server a voice port of its own in
+`overlay/<server>/plugins/voicechat/config.toml`, for example 24454 and 24455, and open both for UDP. The grants
+these plugins need go in `overlay/<server>/plugins/capabilities.toml`.
+
+With [Section Store](https://github.com/jvz-devx/calcite-section-store) in the list, the World page gets a switch to keep the round's world in Section Store
+instead of region files. It needs `grant = ["providers", "dynamic_worlds"]`. The launcher
+doesn't pregenerate such a world, because the store is too slow for that. I'd leave it off for now: with 8 players
+on an older Calcite the server fell seconds behind and then stopped. I haven't tried it on this one.
+
+[LSS](https://github.com/jvz-devx/calcite-lss) sends distant terrain to players with Voxy. It keeps a map of the
+world, so list its database under `wipe` or players see the previous round's land. After pregenerating a world, the
+launcher has LSS store all of it, and the lobby shows the progress. LSS needs `"console"` in its grant for that. The
+World page has a switch for it.
+
+LSS also shows players with Voxy where others are, up to 2048 blocks away, which gives the runners away. Turn that
+off with `far_players_mode = "off"` in `overlay/<server>/plugins/lss/config.toml`, for both servers.
+
+## Play
+
+| Slot | Item | Does |
+| --- | --- | --- |
+| 1 | Compass | Say what you want to be |
+| 5 | Book | The next round's rules and players |
+| 8 | Red or green block | Not ready or ready |
+| 9 | Command block | The settings, for players with `manhunt.admin` (operators by default) |
+
+Save the settings as a preset on the Presets page, or with a name of your own: `/manhunt save <name>`. `/manhunt load
+<name>` and `/manhunt delete <name>` work too. Presets hold everything except who runs, and survive restarts.
+
+`/manhunt` also opens the settings. During a round, `/manhunt stop` ends it. `/taunt` does the same as the horn.
+
+## Test
+
+```sh
+calx test tests/rules_test.calx
+python3 tests/round_test.py .deps/calcite 25565
+```
+
+The second plays rounds with two bots against a running launcher in offline mode, where `Runa` is an operator on
+both servers.
+
+## License
+
+MIT

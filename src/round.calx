@@ -1,0 +1,753 @@
+/// The round server: from the platform to the result.
+module src.round
+
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_NEIGHBORS, BlockPos, GAME_MODE_ADVENTURE, GAME_MODE_SPECTATOR, GAME_MODE_SURVIVAL, GlobalCtx, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, HEIGHTMAP_OCEAN_FLOOR, Inventory, Location, Player, PlayerInfo, REGISTRY_MOB_EFFECT, REGISTRY_SOUND_EVENT, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, Vec3, VirtualObject, World}
+import calcite.attrs.{io, message, service_fn}
+import calcite.kit
+import calcite.kit.{Delivery, Event, FileOp, IoResult, Nbt, Text, To, from_bytes, random, random_below, tell, to_bytes}
+import src.ids.{id_of, player_id}
+import src.look.{Icon, calm, clock, mark_of, stack, text, text_bytes}
+import src.model.{Answer, Round, Settings}
+import src.rules.{after_death, harmful, next_target, winner}
+import src.state.{Body, Config, Fighter, HUNTER, Needle, Play, RUNNER, SPECTATOR, Trace, Trail, voice_rule}
+import std.nbt.{Tag}
+
+const FLOOR: i32 = 250
+const HALF: i32 = 5
+/// Where players land, beside the platform rather than under it.
+const DROP: i32 = 12
+const OVERWORLD: str = "minecraft:overworld"
+const COMPASS: str = "tracker"
+const HORN: str = "taunt"
+
+@message(region: "refresh")
+pub struct RoundBeat {
+    pub player: u64
+}
+
+@message(region: "show_line")
+pub struct Line {
+    pub player: u64
+    pub words: String
+    pub color: String
+}
+
+@message(region: "give_boon")
+pub struct Boon {
+    pub player: u64
+    pub effect: String
+    pub ticks: i32
+    pub level: i32
+}
+
+@message(region: "land_crate")
+pub struct Crate {
+    pub player: u64
+}
+
+@message(region: "play_horn")
+pub struct HornCall {
+    pub player: u64
+}
+
+/// The voice chat plugin's own service: carries a player's voice to everyone for a while.
+/// Answers whether that player is connected to the voice chat.
+@service_fn(service: "voicechat.broadcast", version: "1.0.0", index: 0, answer: "bool")
+pub struct Broadcast {
+    pub most: u64
+    pub least: u64
+    pub ticks: i32
+}
+
+/// The voice chat plugin's rules for one player: who hears them, and from how far.
+@service_fn(service: "voicechat.rules", version: "1.0.0", index: 0, answer: "bool")
+pub struct VoiceRules {
+    pub most: u64
+    pub least: u64
+    pub team: i32
+    pub ghost: bool
+    pub distance: i32
+}
+
+/// What a region tells the global instance: `death`, `dragon`, `stop`, `crate`, `taunt` or `landed`.
+@message(global: "hear")
+pub struct News {
+    pub kind: String
+    pub uuid: String
+    pub words: String
+}
+
+fn show_line(ctx: RegionCtx, l: Line) ! AbiError {
+    if let err(e) = tell(ctx, Player { raw: l.player }, Text.parse("<{l.color}>{l.words.replace("<", "\\<")}")) { try calm(ctx, "message", e) }
+}
+
+fn say_all(ctx: GlobalCtx, words: String, color: str) ! AbiError {
+    for p in try ctx.server_players() {
+        try (Line { player: p.player, words: words.copy(), color: String(color) }).send(ctx, To.Player(Player { raw: p.player }), Delivery {})
+    }
+}
+
+// --- The global side ---------------------------------------------------------------------
+
+@io
+pub fn round_read(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    if not r.ok { return }
+    let words = r.text() else return
+    let ok(round) = Round.from_json_text(words) else return
+    var play = try Play.of(ctx)
+    if round.phase == "play" {
+        if play.id != round.id {
+            play = Play { id: round.id.copy(), phase: "gather", json: round.settings.to_json_text(), spectators: round.spectators.copy() }
+            for id in round.runners { play.fighters.push(Fighter { uuid: id.copy(), name: "", role: RUNNER, lives: round.settings.lives.max(1) }) }
+            try prepare(ctx, round.settings)
+            try play.put(ctx)
+        }
+        if play.phase == "gather" { try answer(ctx, "ready", play, String()) }
+        return
+    }
+    if play.id != round.id { return }
+    if round.phase == "stop" and play.phase != "over" and play.phase != "leave" {
+        try finish(ctx, mut play, false, String("The round was stopped"))
+        try play.put(ctx)
+    }
+    if round.phase == "leave" and play.phase != "leave" {
+        play.phase = String("leave")
+        play.since = 0
+        try play.put(ctx)
+    }
+}
+
+fn prepare(ctx: GlobalCtx, s: Settings) ! AbiError {
+    for (name, wide) in [(OVERWORLD, s.border), ("minecraft:the_nether", s.nether_border)] {
+        let ok(world) = ctx.world_by_name(String(name)) else {
+            try kit.log(ctx, 3, "there is no world {name} to put a border in")
+            continue
+        }
+        try ctx.world_set_border_center(world, 0.0, 0.0)
+        try ctx.world_set_border_size(world, f64(wide), 0)
+    }
+    try set_pvp(ctx, false)
+}
+
+fn set_pvp(ctx: GlobalCtx, on: bool) ! AbiError {
+    if let ok(world) = ctx.world_by_name(String(OVERWORLD)) { try ctx.world_set_pvp(world, on) }
+}
+
+fn answer(ctx: GlobalCtx, file: str, play: Play, detail: String) ! AbiError {
+    let a = Answer { round: play.id.copy(), ok: true, detail: detail.copy() }
+    _ = try kit.file(ctx, FileOp.Write, "{file}.json", a.to_json_text().to_bytes(), Answered.callback())
+}
+
+@io
+pub fn answered(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    if not r.ok { try kit.log(ctx, 3, "a file wasn't written: {r.error}") }
+}
+
+fn finish(ctx: GlobalCtx, play: mut Play, runners_won: bool, result: String) ! AbiError {
+    play.phase = String("over")
+    play.since = 0
+    play.runners_won = runners_won
+    play.result = result.copy()
+    try say_all(ctx, "{result}. Back to the lobby in 10 seconds.", "gold")
+}
+
+fn runners_left(play: Play) -> i32 {
+    return i32.wrap(play.fighters.filter(|f| f.role == RUNNER).len())
+}
+
+fn enter(play: mut Play, phase: str) {
+    play.phase = String(phase)
+    play.since = 0
+}
+
+pub fn pulse(ctx: GlobalCtx) ! AbiError {
+    let now = try ctx.server_tick()
+    let second = now / 10 % 2 == 0
+    if second { _ = try kit.file(ctx, FileOp.Read, String("round.json"), [], RoundRead.callback()) }
+    var play = try Play.of(ctx)
+    if play.id.is_empty() { return }
+    let s = play.settings()
+    let online = try ctx.server_players()
+    try enroll(ctx, mut play, s, online)
+    play.since += 10
+    if play.phase == "gather" {
+        let here = play.fighters.filter(|f| f.role == RUNNER and online.any(|p| id_of(p) == f.uuid)).len()
+        let all = here == play.fighters.filter(|f| f.role == RUNNER).len()
+        // Five seconds on the platform from when the last runner is in, as joining can take a while.
+        play.together = if here > 0 and all { play.together + 10 } else { 0 }
+        if here > 0 and (play.together >= 100 or play.since >= 1200) {
+            enter(mut play, "headstart")
+            try say_all(ctx, "The runners are off! Hunters follow in {clock(i64(s.headstart))}.", "aqua")
+        } else if play.since >= 2400 {
+            try finish(ctx, mut play, false, String("No runner showed up"))
+        }
+    } else if play.phase == "headstart" and play.since >= i64(s.headstart) * 20 {
+        enter(mut play, "hunt")
+        play.next_event = i64(s.event_every) * 20
+        try set_pvp(ctx, true)
+        try say_all(ctx, String("The hunt is on!"), "red")
+        if s.dream_luck { try say_all(ctx, String("Dream Luck is on. What are the odds?"), "light_purple") }
+    } else if play.phase == "hunt" {
+        play.elapsed += 10
+        if let who = winner(false, runners_left(play), play.elapsed, i64(s.time_limit) * 1200) {
+            _ = who
+            let why = if runners_left(play) == 0 { "The hunters win: no runners left" } else { "The hunters win: time is up" }
+            try finish(ctx, mut play, false, String(why))
+        } else if s.event_every > 0 and play.elapsed >= play.next_event {
+            play.next_event = play.elapsed + i64(s.event_every) * 20
+            try random_event(ctx, mut play, s, online, now)
+        }
+    } else if play.phase == "over" and second and play.since >= 200 {
+        try answer(ctx, "finished", play, play.result)
+    } else if play.phase == "leave" and second and (online.is_empty() or play.since >= 300) {
+        try answer(ctx, "empty", play, String())
+    }
+    try track(ctx, play, s, online, second)
+    try play.put(ctx)
+    for p in online { try (RoundBeat { player: p.player }).send(ctx, To.Player(Player { raw: p.player }), Delivery {}) }
+}
+
+// Gives everyone who is here a role, by what the lobby sent or the rule for late players.
+fn enroll(ctx: GlobalCtx, play: mut Play, s: Settings, online: List<PlayerInfo>) ! AbiError {
+    for p in online {
+        let id = id_of(p)
+        if let i = play.fighters.position(|f| f.uuid == id) {
+            if play.fighters[i].name.is_empty() { play.fighters[i].name = try ctx.player_name(Player { raw: p.player }) }
+            continue
+        }
+        let early = play.phase == "gather" or play.phase == "headstart"
+        let watch = play.spectators.contains(id) or (not early and not s.late_join_hunts)
+        play.fighters.push(Fighter { uuid: id, name: try ctx.player_name(Player { raw: p.player }), role: if watch { SPECTATOR } else { HUNTER } })
+    }
+}
+
+// Remembers where each runner was last seen in each world, and keeps the bar and board current.
+fn track(ctx: GlobalCtx, play: Play, s: Settings, online: List<PlayerInfo>, second: bool) ! AbiError {
+    var trail = try Trail.of(ctx)
+    for p in online {
+        let id = id_of(p)
+        if not play.fighters.any(|f| f.uuid == id and f.role == RUNNER) { continue }
+        let t = Trace { uuid: id, world: p.world, x: i32.saturate(p.x.floor()), y: i32.saturate(p.y.floor()), z: i32.saturate(p.z.floor()) }
+        if let i = trail.traces.position(|o| o.uuid == t.uuid and o.world == t.world) { trail.traces[i] = t } else { trail.traces.push(t) }
+    }
+    if second {
+        let bar = bar_spec(play, s)
+        let board = board_spec(play)
+        if trail.bar == 0 {
+            trail.bar = (try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, bar)).raw
+            trail.board = (try ctx.virtual_create(VIRTUAL_KIND_SCOREBOARD, board)).raw
+        } else {
+            try ctx.virtual_update(VirtualObject { raw: trail.bar }, bar)
+            try ctx.virtual_update(VirtualObject { raw: trail.board }, board)
+        }
+    }
+    try trail.put(ctx)
+}
+
+fn bar_spec(play: Play, s: Settings) -> List<u8> {
+    var full = 1.0
+    var color = 6
+    var words = String()
+    if play.phase == "gather" {
+        words = String("Waiting for everyone to arrive")
+    } else if play.phase == "headstart" {
+        let all = i64(s.headstart).max(1) * 20
+        full = 1.0 - f64.nearest(play.since) / f64.nearest(all)
+        color = 3
+        words = "Hunters go down in {clock((all - play.since) / 20)}"
+    } else if play.phase == "hunt" and s.time_limit > 0 {
+        let all = i64(s.time_limit) * 1200
+        full = 1.0 - f64.nearest(play.elapsed) / f64.nearest(all)
+        color = 2
+        words = "Time left: {clock((all - play.elapsed) / 20)}"
+    } else if play.phase == "hunt" {
+        color = 2
+        words = "The hunt: {clock(play.elapsed / 20)}"
+    } else {
+        color = 4
+        words = play.result.copy()
+    }
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("title"), text(words, "white"))
+    m.insert(String("progress"), Tag.Float(f32.nearest(full.max(0.0).min(1.0))))
+    m.insert(String("color"), Tag.Int(color))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn board_spec(play: Play) -> List<u8> {
+    var lines: List<Tag> = [text(String("Runners"), "aqua")]
+    for f in play.fighters {
+        if f.role != RUNNER or lines.len() >= 11 { continue }
+        lines.push(text("{if f.name.is_empty() { String("(not here yet)") } else { f.name.copy() }}: {f.lives} {if f.lives == 1 { "life" } else { "lives" }}", "white"))
+    }
+    lines.push(text("Hunters: {play.fighters.filter(|f| f.role == HUNTER).len()}", "red"))
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("title"), text(String("MANHUNT"), "gold"))
+    m.insert(String("lines"), Tag.List(lines))
+    return to_bytes(Tag.Compound(m))
+}
+
+fn random_event(ctx: GlobalCtx, play: mut Play, s: Settings, online: List<PlayerInfo>, now: i64) ! AbiError {
+    var pool = List<str>()
+    // The Nether's top is its roof and the End's is mostly void.
+    let above = (try ctx.world_by_name(String(OVERWORLD))).raw
+    let under = online.filter(|p| p.world == above and play.fighters.any(|f| f.uuid == id_of(p) and f.role != SPECTATOR))
+    if s.supply_drop and not under.is_empty() { pool.push("supply") }
+    if s.speed_boost { pool.push("speed") }
+    if s.compass_jam { pool.push("jam") }
+    if s.reveal { pool.push("reveal") }
+    if pool.is_empty() or online.is_empty() { return }
+    let kind = pool[usize.wrap(try random_below(ctx, u64(pool.len())))]
+    if kind == "supply" {
+        let who = under[usize.wrap(try random_below(ctx, u64(under.len())))].player
+        try (Crate { player: who }).send(ctx, To.Player(Player { raw: who }), Delivery {})
+    } else if kind == "jam" {
+        play.jammed_until = now + 600
+        try say_all(ctx, String("The hunters' compasses are jammed for 30 seconds!"), "light_purple")
+    } else {
+        let speed = kind == "speed"
+        for p in online {
+            let id = id_of(p)
+            let wanted = play.fighters.any(|f| f.uuid == id and (f.role == RUNNER or (speed and f.role == HUNTER)))
+            if not wanted { continue }
+            try (Boon { player: p.player, effect: if speed { String("minecraft:speed") } else { String("minecraft:glowing") }, ticks: if speed { 600 } else { 300 }, level: if speed { 1 } else { 0 } }).send(ctx, To.Player(Player { raw: p.player }), Delivery {})
+        }
+        try say_all(ctx, if speed { String("Everyone is fast for 30 seconds!") } else { String("The runners glow for 15 seconds!") }, "light_purple")
+    }
+}
+
+fn hear(ctx: GlobalCtx, n: News) ! AbiError {
+    var play = try Play.of(ctx)
+    if play.id.is_empty() or play.phase == "over" or play.phase == "leave" { return }
+    if n.kind == "crate" {
+        try say_all(ctx, n.words, "light_purple")
+        return
+    }
+    if n.kind == "taunt" {
+        try say_all(ctx, n.words, "light_purple")
+        for p in try ctx.server_players() { try (HornCall { player: p.player }).send(ctx, To.Player(Player { raw: p.player }), Delivery {}) }
+        return
+    }
+    if n.kind == "landed" {
+        if not play.landing.is_empty() { return }
+        let at = n.words.split(" ")
+        play.landing = at.map(|v| i32.parse(v) ?? DROP)
+        // The launcher makes it the world's spawn, so nobody respawns in what the landing avoided.
+        try answer(ctx, "spawn", play, n.words)
+    } else if n.kind == "stop" {
+        try finish(ctx, mut play, false, String("The round was stopped"))
+    } else if n.kind == "dragon" and play.phase == "hunt" {
+        try finish(ctx, mut play, true, String("The runners win: the dragon is dead"))
+    } else if n.kind == "death" {
+        let i = play.fighters.position(|f| f.uuid == n.uuid) else return
+        if play.fighters[i].role != RUNNER { return }
+        let s = play.settings()
+        let fate = after_death(play.fighters[i].lives)
+        play.fighters[i].lives = fate.lives
+        let name = play.fighters[i].name.copy()
+        if fate.out {
+            play.fighters[i].role = if s.runner_becomes_hunter { HUNTER } else { SPECTATOR }
+            try say_all(ctx, "{name} is out{if s.runner_becomes_hunter { " and joins the hunters" } else { "" }}!", "gold")
+        } else {
+            try say_all(ctx, "{name} has {fate.lives} {if fate.lives == 1 { "life" } else { "lives" }} left.", "gold")
+        }
+    } else { return }
+    try play.put(ctx)
+}
+
+// --- The region side ---------------------------------------------------------------------
+
+fn platform(ctx: RegionCtx, world: World, there: bool) ! AbiError {
+    let ok(now) = ctx.block_get(world, BlockPos { x: 0, y: FLOOR, z: 0 }) else return
+    let air = try ctx.block_state_resolve("minecraft:air")
+    if (now != air) == there { return }
+    let glass = if there { try ctx.block_state_resolve("minecraft:glass") } else { air }
+    for x in -HALF..=HALF {
+        for z in -HALF..=HALF {
+            try ctx.block_set(world, BlockPos { x: x, y: FLOOR, z: z }, glass, BLOCK_UPDATE_CLIENTS)
+            if x.abs() != HALF and z.abs() != HALF { continue }
+            for y in 1..=3 { try ctx.block_set(world, BlockPos { x: x, y: FLOOR + y, z: z }, glass, BLOCK_UPDATE_CLIENTS) }
+        }
+    }
+}
+
+fn give_boon(ctx: RegionCtx, b: Boon) ! AbiError {
+    // A dead player has nothing to give it to.
+    let ok(body) = ctx.player_entity(Player { raw: b.player }) else return
+    let kind = try ctx.id_resolve(REGISTRY_MOB_EFFECT, b.effect)
+    if let err(e) = ctx.entity_add_effect(body, kind, b.ticks, b.level, 6) { try kit.log(ctx, 2, "no effect given ({e.code})") }
+}
+
+fn land_crate(ctx: RegionCtx, c: Crate) ! AbiError {
+    if let err(e) = drop_near(ctx, Player { raw: c.player }) { try calm(ctx, "supply drop", e) }
+}
+
+fn drop_near(ctx: RegionCtx, p: Player) ! AbiError {
+    let at = try ctx.player_location(p)
+    let world = World { raw: at.world }
+    if not (try ctx.world_name(world)).ends_with("overworld") { return }
+    for _ in 0..40 {
+        let x = i32.saturate(at.x) + i32.wrap(i64.wrap(try random_below(ctx, 121))) - 60
+        let z = i32.saturate(at.z) + i32.wrap(i64.wrap(try random_below(ctx, 121))) - 60
+        let y = (try dry(ctx, world, x, z)) else continue
+        let pos = BlockPos { x: x, y: y, z: z }
+        if (try ctx.block_get(world, pos)) != try ctx.block_state_resolve("minecraft:air") { continue }
+        try ctx.block_set(world, pos, try ctx.block_state_resolve("minecraft:chest"), BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_NEIGHBORS)
+        try ctx.container_set_loot_table(world, pos, String("minecraft:chests/simple_dungeon"), i64.wrap(try random(ctx)))
+        let sound = try ctx.id_resolve(REGISTRY_SOUND_EVENT, "minecraft:block.beacon.activate")
+        try ctx.world_play_sound(world, sound, Vec3 { x: f64(x), y: f64(y), z: f64(z) }, 4.0f32, 1.0f32)
+        try (News { kind: "crate", uuid: "", words: "A supply drop landed at {x}, {y}, {z}!" }).send(ctx, To.Global, Delivery {})
+        return
+    }
+}
+
+fn refresh(ctx: RegionCtx, b: RoundBeat) ! AbiError {
+    if let err(e) = bring_up(ctx, Player { raw: b.player }) { try calm(ctx, "round beat", e) }
+}
+
+fn bring_up(ctx: RegionCtx, p: Player) ! AbiError {
+    let play = try Play.of(ctx)
+    let id = try player_id(ctx, p)
+    let me = play.fighter(id) else return
+    let at = try ctx.player_location(p)
+    let world = World { raw: at.world }
+    var body = try Body.of(ctx, p)
+    var needle = try Needle.of(ctx, p)
+    let before = body.copy()
+    let trail = try Trail.of(ctx)
+    if trail.bar != 0 {
+        try ctx.virtual_show(VirtualObject { raw: trail.bar }, p)
+        try ctx.virtual_show(VirtualObject { raw: trail.board }, p)
+    }
+    if play.phase == "leave" {
+        let now = try ctx.server_tick()
+        if now >= needle.sent_on {
+            needle.sent_on = now + 100
+            try needle.put(ctx, p)
+            let c = try Config.get(ctx)
+            try ctx.player_transfer(p, c.public_host, u32.wrap(c.lobby_port))
+        }
+        return
+    }
+    if body.round != play.id { body = Body { round: play.id.copy() } }
+    let waiting = play.phase == "gather" or (play.phase == "headstart" and me.role != RUNNER)
+    let stage = if waiting { "platform" } else if me.role == SPECTATOR { "watching" } else { "ground" }
+    let overworld = (try ctx.world_name(world)).ends_with("overworld")
+    // It stays a little longer than the hunters do, so one whose landing isn't loaded yet can't fall.
+    let lingers = play.since < 100
+    if overworld and not (play.phase == "over" and lingers) { try platform(ctx, world, play.phase == "gather" or play.phase == "headstart" or (play.phase == "hunt" and lingers)) }
+    if body.role != me.role or needle.team != me.role {
+        try ctx.player_set_team(p, match me.role { RUNNER => String("runners"), HUNTER => String("hunters"), _ => String() })
+        body.role = me.role
+        needle.team = me.role
+        try needle.put(ctx, p)
+    }
+    if set_voice(ctx, p, play, me.role, mut needle) { try needle.put(ctx, p) }
+    let fell = waiting and (at.y < f64(FLOOR) - 5.0 or not overworld)
+    if body.stage != stage or fell {
+        // A dead player can't be moved, so the stage only counts once the move worked.
+        if try move_to(ctx, p, stage, at, overworld, body.stage == "platform", play.landing) {
+            body.stage = String(stage)
+            if stage != "platform" and me.role != SPECTATOR { try start_title(ctx, p, me.role) }
+        }
+    }
+    if play.phase == "over" and not body.told_end {
+        let won = me.role != SPECTATOR and (me.role == RUNNER) == play.runners_won
+        try ctx.player_send_title(p, text_bytes(if me.role == SPECTATOR or play.result.contains("stopped") { String("Round over") } else if won { String("You win!") } else { String("You lose") }, if won { "green" } else { "red" }), text_bytes(play.result, "white"), 10, 100, 20)
+        body.told_end = true
+    }
+    if body.role == HUNTER and body.stage == "ground" {
+        try point(ctx, p, mut body, mut needle, play, trail, at.world)
+    }
+    if body.stage != "platform" and me.role != SPECTATOR {
+        let had = needle.horn
+        try horn(ctx, p, mut needle, may_taunt(play, play.settings(), me.role))
+        if needle.horn != had { try needle.put(ctx, p) }
+    }
+    if play.phase == "hunt" and (try ctx.world_name(world)).ends_with("the_end") {
+        // The advancement needs someone to blame, which an exploding bed may not have.
+        let dead = (try ctx.player_advancement_done(p, String("minecraft:end/kill_dragon"))) or (play.since / 10 % 2 == 0 and try way_out(ctx, world))
+        if dead { try (News { kind: "dragon", uuid: id, words: "" }).send(ctx, To.Global, Delivery {}) }
+    }
+    if body.round != before.round or body.role != before.role or body.stage != before.stage or body.target != before.target or body.told_end != before.told_end { try body.put(ctx, p) }
+}
+
+fn start_title(ctx: RegionCtx, p: Player, role: i32) ! AbiError {
+    let (head, line, color) = if role == RUNNER { ("Run!", "Kill the ender dragon and stay alive", "aqua") } else { ("Hunt!", "Stop the runners. Click the compass to switch target", "red") }
+    try ctx.player_send_title(p, text_bytes(String(head), color), text_bytes(String(line), "white"), 5, 60, 15)
+}
+
+fn move_to(ctx: RegionCtx, p: Player, stage: str, at: Location, overworld: bool, from_platform: bool, landing: List<i32>) -> bool ! AbiError {
+    if stage == "watching" {
+        try ctx.player_set_game_mode(p, GAME_MODE_SPECTATOR)
+        return true
+    }
+    // A runner who is out goes on from where they respawn, and the platform is in the overworld.
+    if stage == "ground" and not from_platform and (not overworld or at.y < f64(FLOOR) - 5.0) {
+        try ctx.player_set_game_mode(p, GAME_MODE_SURVIVAL)
+        return true
+    }
+    var to = Location { world: at.world, x: 0.5, y: f64(FLOOR) + 1.0, z: 0.5, yaw: at.yaw, pitch: at.pitch }
+    if not overworld { to.world = (try ctx.world_by_name(String(OVERWORLD))).raw }
+    if stage == "ground" {
+        let spot = (try land(ctx, World { raw: to.world }, landing)) else return false
+        to.x = f64(spot.x) + 0.5
+        to.y = f64(spot.y)
+        to.z = f64(spot.z) + 0.5
+    }
+    if let err(e) = ctx.player_teleport(p, to) {
+        try kit.log(ctx, 3, "no landing at {to.x} {to.y} {to.z}: {e.name()}")
+        return false
+    }
+    try ctx.player_set_game_mode(p, if stage == "ground" { GAME_MODE_SURVIVAL } else { GAME_MODE_ADVENTURE })
+    // Who logged in may have stood in anything for a moment, and burns on up here.
+    if stage == "platform" { try care(ctx, p) }
+    if stage == "ground" and landing.is_empty() { try (News { kind: "landed", uuid: "", words: "{i32.saturate(to.x.floor())} {i32.saturate(to.y)} {i32.saturate(to.z.floor())}" }).send(ctx, To.Global, Delivery {}) }
+    return true
+}
+
+fn care(ctx: RegionCtx, p: Player) ! AbiError {
+    let ok(body) = ctx.player_entity(p) else return
+    for (name, ticks, level) in [("minecraft:fire_resistance", 400, 0), ("minecraft:instant_health", 1, 3)] {
+        let kind = try ctx.id_resolve(REGISTRY_MOB_EFFECT, name)
+        if let err(e) = ctx.entity_add_effect(body, kind, ticks, level, 0) { try calm(ctx, "care", e) }
+    }
+}
+
+// Where someone can stand in this column, or none: dry, nothing harmful, no lava near, no cliff.
+fn dry(ctx: RegionCtx, world: World, x: i32, z: i32) -> i32? ! AbiError {
+    // One of these heightmaps counts water and lava as ground, the other doesn't. It counts leaves.
+    let ok(y) = ctx.world_top_y(world, x, z, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES) else return none
+    let ok(bed) = ctx.world_top_y(world, x, z, HEIGHTMAP_OCEAN_FLOOR) else return none
+    // The platform is a top too, but not for long.
+    if y != bed or y < -50 or y >= FLOOR - 2 { return none }
+    for up in -1..=1 {
+        if harmful(try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: x, y: y + up, z: z }))) { return none }
+    }
+    for dx in -3..=3 {
+        for dz in -3..=3 {
+            let ok(top) = ctx.world_top_y(world, x + dx, z + dz, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES) else return none
+            if dx.abs() <= 1 and dz.abs() <= 1 and (top - y).abs() > 3 { return none }
+            if (try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: x + dx, y: top - 1, z: z + dz }))).contains("lava") { return none }
+        }
+    }
+    return some(y)
+}
+
+// A place to land near the first one's, or none while the ground there isn't loaded.
+fn land(ctx: RegionCtx, world: World, landing: List<i32>) -> BlockPos? ! AbiError {
+    let (cx, cz) = if landing.is_empty() { (DROP, DROP) } else { (landing[0], landing[2]) }
+    let ok(top) = ctx.world_top_y(world, cx, cz, HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES) else {
+        // The first one's own spot is good, and a teleport waits for the ground to load.
+        return if landing.is_empty() { none } else { some(BlockPos { x: landing[0], y: landing[1], z: landing[2] }) }
+    }
+    for i in 0..60 {
+        let r = 3 + i * 2 / 3
+        let x = cx + i32.wrap(i64.wrap(try random_below(ctx, u64.wrap(r * 2 + 1)))) - r
+        let z = cz + i32.wrap(i64.wrap(try random_below(ctx, u64.wrap(r * 2 + 1)))) - r
+        if let y = try dry(ctx, world, x, z) { return some(BlockPos { x: x, y: y, z: z }) }
+    }
+    // Nowhere near is safe, so there will be a floor to stand on.
+    let stone = try ctx.block_state_resolve("minecraft:smooth_stone")
+    for dx in -2..=2 { for dz in -2..=2 { try ctx.block_set(world, BlockPos { x: cx + dx, y: top, z: cz + dz }, stone, BLOCK_UPDATE_CLIENTS) } }
+    return some(BlockPos { x: cx, y: top + 1, z: cz })
+}
+
+// Whether the way out of the End is open, which only a dead dragon does.
+fn way_out(ctx: RegionCtx, world: World) -> bool ! AbiError {
+    let portal = try ctx.block_state_resolve("minecraft:end_portal")
+    for y in 30..100 {
+        let ok(there) = ctx.block_get(world, BlockPos { x: 1, y: y, z: 0 }) else return false
+        if there == portal { return true }
+    }
+    return false
+}
+
+// --- The compass -------------------------------------------------------------------------
+
+// The slot of the item marked `act`, or -1. The whole inventory is only searched when it isn't
+// where it was, and now and then to take away a second one.
+fn find(ctx: RegionCtx, hold: Inventory, act: str, last: i32, now: i64) -> i32 ! AbiError {
+    if last >= 0 and now / 10 % 10 != 0 and try is_marked(ctx, hold, act, last) { return last }
+    var found = -1
+    for slot in 0..41 {
+        if not try is_marked(ctx, hold, act, slot) { continue }
+        if found < 0 { found = slot } else { try ctx.inventory_set(hold, u32.wrap(slot), []) }
+    }
+    return found
+}
+
+// Gives a taunt horn to those who may taunt, and takes it from those who may not.
+fn horn(ctx: RegionCtx, p: Player, needle: mut Needle, wanted: bool) ! AbiError {
+    let now = try ctx.server_tick()
+    let hold = try ctx.player_inventory(p)
+    let found = try find(ctx, hold, HORN, needle.horn, now)
+    if found >= 0 {
+        if not wanted { try ctx.inventory_set(hold, u32.wrap(found), []) }
+        needle.horn = if wanted { found } else { -1 }
+        return
+    }
+    if not wanted { return }
+    // The last hotbar slot first, as the first ones are for tools.
+    for i in 0..36 {
+        let slot = if i < 9 { 8 - i } else { i }
+        if not (try ctx.inventory_get(hold, u32.wrap(slot))).is_empty() { continue }
+        var lore: List<String> = ["Click to blow it"]
+        if let ok(_) = Broadcast.lookup(ctx, String("voicechat")) { lore = ["Click, then talk: everyone hears you", "Needs the Simple Voice Chat mod"] }
+        let icon = Icon { item: String("minecraft:goat_horn"), name: String("Taunt"), color: "light_purple", lore: lore }
+        try ctx.inventory_set(hold, u32.wrap(slot), try (try stack(ctx, icon, String(HORN))).build(ctx))
+        needle.horn = slot
+        return
+    }
+}
+
+fn may_taunt(play: Play, s: Settings, role: i32) -> bool {
+    return s.taunt and play.phase == "hunt" and (role == RUNNER or (role == HUNTER and s.taunt_hunters))
+}
+
+/// Lets everyone in the round hear this player's voice for a while.
+pub fn taunt(ctx: RegionCtx, p: Player) ! AbiError {
+    let play = try Play.of(ctx)
+    let s = play.settings()
+    let id = try player_id(ctx, p)
+    let me = play.fighter(id) else return
+    if not may_taunt(play, s, me.role) { return }
+    var needle = try Needle.of(ctx, p)
+    let now = try ctx.server_tick()
+    if now < needle.taunt_from {
+        try ctx.player_send(p, text_bytes("You can taunt again in {clock((needle.taunt_from - now + 19) / 20)}", "red"), true)
+        return
+    }
+    needle.taunt_from = now + i64(s.taunt_length + s.taunt_wait) * 20
+    try needle.put(ctx, p)
+    let heard = shout(ctx, p, s.taunt_length * 20)
+    if heard { try ctx.player_send(p, text_bytes("Talk! Everyone hears you for {s.taunt_length} seconds", "light_purple"), true) }
+    try (News { kind: "taunt", uuid: id, words: "{me.name} is taunting{if heard { ". Listen!" } else { "!" }}" }).send(ctx, To.Global, Delivery {})
+}
+
+// Tells the voice chat plugin who may hear this player. Repeats it now and then, as that plugin can
+// restart. Without the plugin this does nothing. Returns whether `needle` changed.
+fn set_voice(ctx: RegionCtx, p: Player, play: Play, role: i32, needle: mut Needle) -> bool {
+    let (team, ghost, distance) = voice_rule(play.settings(), play.phase, role)
+    let rule = "{play.id}/{team}/{ghost}/{distance}"
+    let ok(now) = ctx.server_tick() else return false
+    if rule == needle.voice and now < needle.voice_on { return false }
+    needle.voice = rule
+    needle.voice_on = now + 100
+    let ok(service) = VoiceRules.lookup(ctx, String("voicechat")) else return true
+    let ok(id) = ctx.player_uuid(p) else return true
+    // An answer of false only means they aren't in the voice chat yet. The rule waits for them.
+    let ok(_) = (VoiceRules { most: id.most, least: id.least, team: team, ghost: ghost, distance: distance }).call(ctx, service) else return true
+    return true
+}
+
+// Asks the voice chat plugin to carry the player's voice. Without it a taunt is only a horn.
+fn shout(ctx: RegionCtx, p: Player, ticks: i32) -> bool {
+    let ok(service) = Broadcast.lookup(ctx, String("voicechat")) else return false
+    let ok(id) = ctx.player_uuid(p) else return false
+    let ok(heard) = (Broadcast { most: id.most, least: id.least, ticks: ticks }).call(ctx, service) else return false
+    return heard
+}
+
+fn play_horn(ctx: RegionCtx, h: HornCall) ! AbiError {
+    let ok(at) = ctx.player_location(Player { raw: h.player }) else return
+    let sound = try ctx.id_resolve(REGISTRY_SOUND_EVENT, "minecraft:item.goat_horn.sound.0")
+    try ctx.world_play_sound(World { raw: at.world }, sound, Vec3 { x: at.x, y: at.y, z: at.z }, 0.6f32, 1.0f32)
+}
+
+fn is_marked(ctx: RegionCtx, hold: Inventory, act: str, slot: i32) -> bool ! AbiError {
+    let bytes = try ctx.inventory_get(hold, u32.wrap(slot))
+    if bytes.is_empty() { return false }
+    return mark_of(try from_bytes(bytes)) == some(String(act))
+}
+
+// Points the hunter's compass at their target, and gives them one if they have none.
+fn point(ctx: RegionCtx, p: Player, body: mut Body, needle: mut Needle, play: Play, trail: Trail, world: u64) ! AbiError {
+    let runners = play.fighters.filter(|f| f.role == RUNNER)
+    if not runners.any(|f| f.uuid == body.target) {
+        body.target = if runners.is_empty() { String() } else { runners[0].uuid.copy() }
+    }
+    let now = try ctx.server_tick()
+    var name = String("Nobody left to track")
+    var spot: Trace? = none
+    if let i = runners.position(|f| f.uuid == body.target) {
+        name = "Tracking {runners[i].name}"
+        if let t = trail.traces.position(|t| t.uuid == body.target and t.world == world) { spot = some(trail.traces[t].copy()) } else { name.push_str(" (never seen here)") }
+    }
+    if now < play.jammed_until {
+        name = String("Jammed!")
+        let spin = i32.wrap(now / 20 * 7919 % 2000)
+        spot = some(Trace { uuid: "", world: world, x: spin - 1000, y: 64, z: 1000 - spin * 3 % 2000 })
+    }
+    let hold = try ctx.player_inventory(p)
+    var found = try find(ctx, hold, COMPASS, needle.slot, now)
+    var fresh = false
+    if found < 0 {
+        for slot in 0..36 { if (try ctx.inventory_get(hold, u32.wrap(slot))).is_empty() { found = slot; break } }
+        if found < 0 { return }
+        fresh = true
+    }
+    var shown = "{name}/{world}"
+    if let s = spot { shown.push_str("/{s.x}/{s.y}/{s.z}") }
+    if not fresh and shown == needle.shown and found == needle.slot { return }
+    // Once a second is enough for the needle, and calmer in the hand.
+    if not fresh and now / 10 % 2 == 1 { return }
+    var item = try stack(ctx, Icon { item: String("minecraft:compass"), name: name, color: "red", lore: ["Click to switch runner", "In another dimension it points to where they left"] }, String(COMPASS))
+    if let s = spot {
+        var target = LinkedMap<String, Tag>()
+        target.insert(String("dimension"), Tag.String(try ctx.world_name(World { raw: world })))
+        target.insert(String("pos"), Tag.IntArray([s.x, s.y, s.z]))
+        var tracker = LinkedMap<String, Tag>()
+        tracker.insert(String("target"), Tag.Compound(target))
+        // Without this the server clears a target that has no lodestone.
+        tracker.insert(String("tracked"), Tag.Byte(0))
+        try item.set("lodestone_tracker", Tag.Compound(tracker))
+    }
+    try ctx.inventory_set(hold, u32.wrap(found), try item.build(ctx))
+    needle.slot = found
+    needle.shown = shown
+    try needle.put(ctx, p)
+}
+
+/// Switches the compass to the next runner. Returns whether the item was a tracking compass.
+pub fn press(ctx: RegionCtx, p: Player, e: Event) -> bool ! AbiError {
+    let item = e.fields.find("item") else return false
+    let kind = mark_of(item) else return false
+    if kind == HORN {
+        try taunt(ctx, p)
+        return true
+    }
+    if kind != COMPASS { return false }
+    let play = try Play.of(ctx)
+    var body = try Body.of(ctx, p)
+    let runners = play.fighters.filter(|f| f.role == RUNNER)
+    if let next = next_target(runners.map(|f| f.uuid.copy()), body.target) {
+        body.target = next.copy()
+        try body.put(ctx, p)
+        if let f = play.fighter(next) { try ctx.player_send(p, text_bytes("Tracking {f.name}", "red"), true) }
+    }
+    return true
+}
+
+// A list of stacks as an event field takes it.
+struct Drops {
+    items: List<Tag>
+}
+
+impl Nbt for Drops {
+    fn to_nbt(self) -> Tag { return Tag.List(self.items.copy()) }
+
+    fn from_nbt(tag: Tag) -> Drops ! String {
+        let Tag.List(items) = tag else fail "not a list"
+        return Drops { items: items.copy() }
+    }
+}
+
+/// Nobody drops their compass or horn, as they get new ones.
+pub fn death(ctx: RegionCtx, p: Player, e: mut Event) ! AbiError {
+    if let all = e.get<Drops>("drops") {
+        let kept = all.items.filter(|i| mark_of(i) == none)
+        if kept.len() != all.items.len() { try e.set(ctx, "drops", Drops { items: kept }) }
+    }
+    try (News { kind: "death", uuid: try player_id(ctx, p), words: "" }).send(ctx, To.Global, Delivery {})
+}

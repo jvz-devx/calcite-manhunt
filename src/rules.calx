@@ -1,0 +1,123 @@
+/// The rules of a round, free of any server call so they can be tested alone.
+module src.rules
+
+import src.model.{Need, Settings}
+
+pub enum Winner {
+    Runners
+    Hunters
+}
+
+pub struct Fate {
+    pub lives: i32
+    pub out: bool
+}
+
+/// A runner's lives after a death.
+pub fn after_death(lives: i32) -> Fate {
+    let left = (lives - 1).max(0)
+    return Fate { lives: left, out: left == 0 }
+}
+
+/// Who has won, if anyone. A dead dragon beats everything else that happened in the same tick.
+pub fn winner(dragon_dead: bool, runners_left: i32, elapsed: i64, limit: i64) -> Winner? {
+    if dragon_dead { return some(Winner.Runners) }
+    if runners_left == 0 { return some(Winner.Hunters) }
+    if limit > 0 and elapsed >= limit { return some(Winner.Hunters) }
+    return none
+}
+
+/// Which target a compass shows after a click: the next one, round to the first.
+pub fn next_target(targets: List<String>, current: String) -> String? {
+    if targets.is_empty() { return none }
+    let at = targets.position(|t| t == current) else return some(targets[0].copy())
+    return some(targets[(at + 1) % targets.len()].copy())
+}
+
+pub struct Found {
+    pub dimension: String
+    pub x: i32
+    pub z: i32
+}
+
+/// Why a found structure doesn't do, or none if it does.
+pub fn refusal(need: Need, wanted_in: String, settings: Settings, found: Found?) -> String? {
+    if not need.on { return none }
+    let at = found else return some(String("not found"))
+    if at.dimension != wanted_in { return some("found in {at.dimension}") }
+    let edge = i64(settings.reach_of(wanted_in))
+    if i64(at.x).abs() > edge or i64(at.z).abs() > edge { return some(String("outside the border")) }
+    let far = i64(need.reach)
+    if i64(at.x) * i64(at.x) + i64(at.z) * i64(at.z) > far * far { return some(String("too far away")) }
+    return none
+}
+
+/// What a `locate` answer says, such as
+/// `The nearest minecraft:fortress in minecraft:the_nether is at [120, ~, -340] (361 blocks away)`.
+/// The dimension is only named where it isn't the one asked in, `asked`.
+pub fn read_locate(line: String, asked: String) -> Found? {
+    let mark = " is at ["
+    let start = line.find(mark) else return none
+    let rest = line[start + mark.len()..]
+    let close = rest.find("]") else return none
+    let parts = rest[..close].split(",")
+    if parts.len() != 3 { return none }
+    let x = i32.parse(parts[0].trim()) else return none
+    let z = i32.parse(parts[2].trim()) else return none
+    var dimension = asked.copy()
+    let before = line[..start]
+    if let at = before.find_last(" in ") { dimension = before[at + 4..] }
+    return some(Found { dimension: dimension, x: x, z: z })
+}
+
+/// Whether a console line ends the wait for a `locate` answer, found or not.
+pub fn ends_locate(line: String) -> bool {
+    if not line.contains("System chat: ") { return false }
+    for said in [" is at [", "Could not find", "There's no ", "Can't find element"] {
+        if line.contains(said) { return true }
+    }
+    return false
+}
+
+/// Whether a block, written as `block_state_name` does, hurts or swallows who stands on or in it.
+pub fn harmful(state: String) -> bool {
+    for part in ["lava", "water", "fire", "magma", "cactus", "powder_snow", "berry_bush", "wither_rose", "cobweb", "dripstone", "leaves", "portal"] {
+        if state.contains(part) { return true }
+    }
+    return false
+}
+
+/// How far a console line says `pregen` is in a dimension, in percent. 100 is done.
+/// `Pregen minecraft:overworld: 36466 of 62500 chunks (58.35%), 2071 a second, ...`
+pub fn read_pregen(line: String, dimension: str) -> i32? {
+    if line.contains("Pregen {dimension} done") { return some(100) }
+    let mark = "Pregen {dimension}: "
+    let at = line.find(mark) else return none
+    let parts = line[at + mark.len()..].split(" ")
+    if parts.len() < 3 or parts[1] != "of" { return none }
+    let done = i64.parse(parts[0]) else return none
+    let all = i64.parse(parts[2]) else return none
+    if all <= 0 { return none }
+    return some(i32.wrap((done * 100 / all).max(0).min(99)))
+}
+
+/// The same for the distant terrain LSS stores: `lss: pregen minecraft:overworld 1250/2401 (52%, ...`.
+/// 0 is started, and -1 is given up.
+pub fn read_far_land(line: String, dimension: str) -> i32? {
+    if line.contains("lss: pregen complete for {dimension}:") { return some(100) }
+    if line.contains("lss: pregen stopped") or line.contains("lss: pregen paused") { return some(-1) }
+    if line.contains("lss: started LOD pregen for {dimension} ") { return some(0) }
+    let mark = "lss: pregen {dimension} "
+    let at = line.find(mark) else return none
+    let parts = line[at + mark.len()..].split(" ")[0].split("/")
+    if parts.len() != 2 { return none }
+    let done = i64.parse(parts[0]) else return none
+    let all = i64.parse(parts[1]) else return none
+    if all <= 0 { return none }
+    return some(i32.wrap((done * 100 / all).max(0).min(99)))
+}
+
+/// The folders a new round clears, all inside the round server's own folder.
+pub fn round_leftovers() -> List<String> {
+    return ["world", "rescue/world", "plugins-data/manhunt", "plugins/manhunt/files"]
+}

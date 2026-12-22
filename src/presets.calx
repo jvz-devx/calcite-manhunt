@@ -1,0 +1,53 @@
+/// Saved settings: the rules for the list, free of any server call.
+module src.presets
+
+import src.model.{Settings}
+import src.state.{Preset}
+
+/// As many as the page shows.
+pub const MOST: usize = 27
+const LONGEST: usize = 32
+
+/// A name as it's kept, or none if nothing is left of it.
+pub fn clean(name: String) -> String? {
+    var out = String()
+    var n = 0usize
+    for c in name.trim().runes() {
+        if u32(c) < 32 or u32(c) == 127 or u32(c) == 0xA7 { continue }
+        if n == LONGEST { break }
+        out.push(c)
+        n += 1
+    }
+    let trimmed = out.trim()
+    return if trimmed.is_empty() { none } else { some(trimmed) }
+}
+
+pub fn find(list: List<Preset>, name: String) -> usize? {
+    return list.position(|p| p.name.to_lower_root() == name.to_lower_root())
+}
+
+/// Saves under a name, over one that has it already. Returns whether there was room.
+pub fn store(list: mut List<Preset>, name: String, s: Settings) -> bool {
+    if let i = find(list, name) {
+        list[i].json = s.to_json_text()
+        return true
+    }
+    if list.len() >= MOST { return false }
+    list.push(Preset { name: name.copy(), json: s.to_json_text() })
+    return true
+}
+
+/// The first free `Preset 1`, `Preset 2` and so on.
+pub fn free_name(list: List<Preset>) -> String {
+    var n = 1
+    while find(list, "Preset {n}") != none { n += 1 }
+    return "Preset {n}"
+}
+
+/// A preset's settings, or none if they can't be read any more.
+pub fn read(p: Preset) -> Settings? {
+    return match Settings.from_json_text(p.json) {
+        ok(s) => some(s),
+        err(_) => none,
+    }
+}

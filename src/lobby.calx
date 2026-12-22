@@ -1,0 +1,477 @@
+/// The lobby server: the hotbar, the ready blocks, the menus and the way to the round.
+module src.lobby
+
+import calcite.{AbiError, BLOCK_UPDATE_CLIENTS, BlockPos, GAME_MODE_ADVENTURE, GAME_MODE_CREATIVE, GlobalCtx, Inventory, Location, Player, REGISTRY_MENU, RegionCtx, World}
+import calcite.attrs.{io, message, task}
+import calcite.kit
+import calcite.kit.{Delivery, Event, FileOp, IoResult, TaskOn, Text, To, now_millis, random_below, tell, u64_le}
+import std.bytes.{put_u64_le}
+import src.ids.{id_of, player_id}
+import src.look.{Icon, calm, mark_of, stack, text_bytes}
+import src.model.{Request, Settings, Status}
+import src.pages
+import src.presets
+import src.pages.{PREF_RUNNER, PREF_SPECTATOR, cells, pref_at, ready_count, title, world_line}
+import src.state.{Admin, Chosen, Config, Desk, Member, Presets, Room, settings}
+
+const FLOOR: i32 = 63
+const HALF: i32 = 9
+const SLOTS: u32 = 41
+
+/// Asks a player's region to bring that player up to date.
+@message(region: "refresh")
+pub struct LobbyBeat {
+    pub player: u64
+}
+
+/// Something a player did that changes the lobby.
+@message(global: "act")
+pub struct Act {
+    pub player: u64
+    pub uuid: String
+    pub kind: String
+    pub page: i32
+    pub slot: i32
+    pub down: bool
+    pub big: bool
+    /// What a typed preset is called.
+    pub name: String = ""
+}
+
+@message(region: "show_note")
+pub struct Note {
+    pub player: u64
+    pub words: String
+    pub color: String
+}
+
+fn show_note(ctx: RegionCtx, n: Note) ! AbiError {
+    if let err(e) = tell(ctx, Player { raw: n.player }, Text.parse("<{n.color}>{n.words.replace("<", "\\<")}")) { try calm(ctx, "message", e) }
+}
+
+fn note(ctx: GlobalCtx, to: u64, words: String, color: str) ! AbiError {
+    try (Note { player: to, words: words.copy(), color: String(color) }).send(ctx, To.Player(Player { raw: to }), Delivery {})
+}
+
+// --- The global side ---------------------------------------------------------------------
+
+pub fn pulse(ctx: GlobalCtx) ! AbiError {
+    let now = try ctx.server_tick()
+    let online = try ctx.server_players()
+    var room = try Room.of(ctx)
+    var changed = false
+    for p in online {
+        let id = id_of(p)
+        if room.members.any(|m| m.uuid == id) { continue }
+        room.members.push(Member { pref: room.choice(id.copy()), uuid: id, name: try ctx.player_name(Player { raw: p.player }) })
+        changed = true
+    }
+    var kept = List<Member>()
+    for m in room.members { if online.any(|p| id_of(p) == m.uuid) { kept.push(m.copy()) } }
+    if kept.len() != room.members.len() { changed = true }
+    room.members = kept
+    // A few settings changes in a row become one request, as each may cost a new world.
+    if room.dirty > 0 and now >= room.dirty + 60 {
+        try write_request(ctx, room, String("none"))
+        room.dirty = 0
+        changed = true
+    }
+    if changed {
+        room.rev += 1
+        try room.put(ctx)
+    }
+    if now / 10 % 2 == 0 {
+        _ = try kit.file(ctx, FileOp.Read, String("status.json"), [], StatusRead.callback())
+        try refresh_all(ctx)
+    }
+}
+
+fn refresh_all(ctx: GlobalCtx) ! AbiError {
+    for p in try ctx.server_players() {
+        try (LobbyBeat { player: p.player }).send(ctx, To.Player(Player { raw: p.player }), Delivery {})
+    }
+}
+
+@io
+pub fn status_read(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    if not r.ok { return }
+    let words = r.text() else return
+    let ok(s) = Status.from_json_text(words) else return
+    var room = try Room.of(ctx)
+    if room.phase == s.phase and room.attempt == s.attempt and room.detail == s.detail and room.world == s.world and room.pregen == s.pregen and room.section_store == s.section_store and room.voice == s.voice and room.far_land == s.far_land and room.lss == s.lss { return }
+    let moved = room.phase != s.phase or room.attempt != s.attempt or room.world != s.world
+    room.phase = s.phase.copy()
+    room.attempt = s.attempt
+    room.detail = s.detail.copy()
+    room.world = s.world.copy()
+    room.pregen = s.pregen
+    room.section_store = s.section_store
+    room.voice = s.voice
+    room.far_land = s.far_land
+    room.lss = s.lss
+    // Only a new phase answers what was sent. A percent more doesn't.
+    if moved { room.sent = 0 }
+    room.rev += 1
+    try room.put(ctx)
+}
+
+@io
+pub fn written(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    if not r.ok { try kit.log(ctx, 3, "a file wasn't written: {r.error}") }
+}
+
+fn write_request(ctx: GlobalCtx, room: Room, action: String) ! AbiError {
+    var wish = Request { serial: try now_millis(ctx), action: action.copy(), settings: try settings(ctx) }
+    for m in room.members {
+        if m.chosen { wish.runners.push(m.uuid.copy()) } else if m.pref == PREF_SPECTATOR { wish.spectators.push(m.uuid.copy()) }
+    }
+    _ = try kit.file(ctx, FileOp.Write, String("request.json"), wish.to_json_text().to_bytes(), Written.callback())
+}
+
+fn act(ctx: GlobalCtx, a: Act) ! AbiError {
+    var room = try Room.of(ctx)
+    let i = room.members.position(|m| m.uuid == a.uuid) else return
+    if a.kind == "ready" {
+        room.members[i].ready = not room.members[i].ready
+    } else if a.kind == "pref" {
+        room.members[i].pref = a.slot
+        room.choose(a.uuid.copy(), a.slot)
+    } else {
+        if not try Admin.check(ctx, Player { raw: a.player }) { return }
+        if a.kind == "save" or a.kind == "load" or a.kind == "delete" {
+            try preset(ctx, mut room, a.player, a.kind.copy(), a.name)
+            room.rev += 1
+            try room.put(ctx)
+            try refresh_all(ctx)
+            return
+        }
+        if not try admin_click(ctx, mut room, a) { return }
+    }
+    room.rev += 1
+    try room.put(ctx)
+    try refresh_all(ctx)
+}
+
+// Returns whether the lobby changed.
+fn admin_click(ctx: GlobalCtx, room: mut Room, a: Act) -> bool ! AbiError {
+    let now = try ctx.server_tick()
+    if a.page == pages.PLAYERS {
+        if a.slot == pages.RANDOM {
+            var pool = List<usize>()
+            for (i, m) in room.members.enumerate() { if m.pref == PREF_RUNNER { pool.push(i) } }
+            if pool.is_empty() { for (i, m) in room.members.enumerate() { if m.pref != PREF_SPECTATOR { pool.push(i) } } }
+            if pool.is_empty() { return false }
+            let pick = pool[usize.wrap(try random_below(ctx, u64(pool.len())))]
+            for i in 0..room.members.len() { room.members[i].chosen = i == pick }
+            return true
+        }
+        if a.slot < 0 or usize.wrap(a.slot) >= room.members.len() or a.slot >= 36 { return false }
+        let i = usize.wrap(a.slot)
+        room.members[i].chosen = not room.members[i].chosen
+        return true
+    }
+    if a.page == pages.PRESETS {
+        let list = (try Presets.of(ctx)).list
+        if a.slot == pages.SAVE {
+            try preset(ctx, mut room, a.player, String("save"), presets.free_name(list))
+            return true
+        }
+        if a.slot == pages.DEFAULTS {
+            try use_settings(ctx, mut room, Settings.fresh())
+            try note(ctx, a.player, String("Loaded the default settings."), "green")
+            return true
+        }
+        if a.slot < 0 or usize.wrap(a.slot) >= list.len() { return false }
+        if a.down and not a.big { return false }
+        let what = String(if a.down { "delete" } else if a.big { "save" } else { "load" })
+        try preset(ctx, mut room, a.player, what, list[usize.wrap(a.slot)].name)
+        return true
+    }
+    if a.page == pages.ROUND { return try round_click(ctx, mut room, a, now) }
+    if pages.missing(room, a.page, a.slot) { return false }
+    var s = try settings(ctx)
+    if not pages.edit(mut s, a.page, a.slot, a.down, a.big) { return false }
+    try (Chosen { json: s.to_json_text() }).put(ctx)
+    room.dirty = now
+    return true
+}
+
+fn use_settings(ctx: GlobalCtx, room: mut Room, s: Settings) ! AbiError {
+    try (Chosen { json: s.to_json_text() }).put(ctx)
+    room.dirty = try ctx.server_tick()
+}
+
+// Saves, loads or deletes a preset and tells the admin how that went.
+fn preset(ctx: GlobalCtx, room: mut Room, who: u64, what: String, name: String) ! AbiError {
+    var kept = try Presets.of(ctx)
+    if what == "save" {
+        let named = presets.clean(name) else {
+            try note(ctx, who, String("Give the preset a name."), "red")
+            return
+        }
+        if not presets.store(mut kept.list, named, try settings(ctx)) {
+            try note(ctx, who, "There is room for {presets.MOST} presets. Delete one first.", "red")
+            return
+        }
+        try kept.put(ctx)
+        try note(ctx, who, "Saved the settings as \"{named}\".", "green")
+        return
+    }
+    let i = presets.find(kept.list, name.trim()) else {
+        try note(ctx, who, "There is no preset \"{name}\".", "red")
+        return
+    }
+    let called = kept.list[i].name.copy()
+    if what == "delete" {
+        _ = kept.list.remove(i)
+        try kept.put(ctx)
+        try note(ctx, who, "Deleted \"{called}\".", "yellow")
+        return
+    }
+    let s = presets.read(kept.list[i]) else {
+        try note(ctx, who, "The settings in \"{called}\" can't be read any more.", "red")
+        return
+    }
+    try use_settings(ctx, mut room, s)
+    try note(ctx, who, "Loaded \"{called}\".", "green")
+}
+
+/// Handles `/manhunt save`, `load` and `delete`.
+pub fn typed(ctx: RegionCtx, p: Player, what: String, name: String) ! AbiError {
+    try (Act { player: p.raw, uuid: try player_id(ctx, p), kind: what.copy(), page: 0, slot: 0, down: false, big: false, name: name.copy() }).send(ctx, To.Global, Delivery {})
+}
+
+fn round_click(ctx: GlobalCtx, room: mut Room, a: Act, now: i64) -> bool ! AbiError {
+    if now < room.sent { return false }
+    if a.slot == pages.RESEED or a.slot == pages.STOP {
+        let playing = room.phase == "running" or room.phase == "starting"
+        let stop = a.slot == pages.STOP
+        if stop != playing {
+            try note(ctx, a.player, if stop { String("There is no round to stop.") } else { String("Stop the round first.") }, "red")
+            return false
+        }
+        try write_request(ctx, room, if stop { String("stop") } else { String("reseed") })
+        room.dirty = 0
+        room.sent = now + 60
+        return true
+    }
+    if a.slot != pages.START { return false }
+    if room.phase != "ready" or room.world != (try settings(ctx)).world_key() {
+        try note(ctx, a.player, "Not yet: {world_line(room)}.", "red")
+        return false
+    }
+    if not room.members.any(|m| m.chosen) {
+        try note(ctx, a.player, String("Pick at least one runner on the Players page."), "red")
+        return false
+    }
+    let (ready, all) = ready_count(room)
+    if ready < all and now >= room.armed {
+        try note(ctx, a.player, "{all - ready} of {all} players aren't ready. Click Start again within 10 seconds to start anyway.", "yellow")
+        room.armed = now + 200
+        return true
+    }
+    try write_request(ctx, room, String("start"))
+    room.dirty = 0
+    room.armed = 0
+    room.sent = now + 200
+    for p in try ctx.server_players() { try note(ctx, p.player, String("The round is about to start!"), "green") }
+    return true
+}
+
+// --- The region side ---------------------------------------------------------------------
+
+fn spawn(world: u64) -> Location {
+    return Location { world: world, x: 0.5, y: f64(FLOOR) + 1.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 }
+}
+
+// Builds the platform once. Its chunks may not be there yet, and then the next beat tries again.
+fn build(ctx: RegionCtx, world: World) ! AbiError {
+    let ok(there) = ctx.block_get(world, BlockPos { x: 0, y: FLOOR, z: 0 }) else return
+    if there != try ctx.block_state_resolve("minecraft:air") { return }
+    let floor = try ctx.block_state_resolve("minecraft:light_blue_stained_glass")
+    let rim = try ctx.block_state_resolve("minecraft:sea_lantern")
+    let wall = try ctx.block_state_resolve("minecraft:barrier")
+    for x in -HALF..=HALF {
+        for z in -HALF..=HALF {
+            let edge = x.abs() == HALF or z.abs() == HALF
+            try ctx.block_set(world, BlockPos { x: x, y: FLOOR, z: z }, if edge { rim } else { floor }, BLOCK_UPDATE_CLIENTS)
+            if not edge { continue }
+            for y in 1..=3 { try ctx.block_set(world, BlockPos { x: x, y: FLOOR + y, z: z }, wall, BLOCK_UPDATE_CLIENTS) }
+        }
+    }
+}
+
+fn refresh(ctx: RegionCtx, b: LobbyBeat) ! AbiError {
+    if let err(e) = bring_up(ctx, Player { raw: b.player }) { try calm(ctx, "lobby beat", e) }
+}
+
+fn bring_up(ctx: RegionCtx, p: Player) ! AbiError {
+    let at = try ctx.player_location(p)
+    try build(ctx, World { raw: at.world })
+    let mode = try ctx.player_game_mode(p)
+    if mode != GAME_MODE_ADVENTURE and mode != GAME_MODE_CREATIVE { try ctx.player_set_game_mode(p, GAME_MODE_ADVENTURE) }
+    let far = at.x.abs() > 64.0 or at.z.abs() > 64.0
+    if at.y < f64(FLOOR) - 4.0 or (far and mode != GAME_MODE_CREATIVE) { try ctx.player_teleport(p, spawn(at.world)) }
+    let room = try Room.of(ctx)
+    let id = try player_id(ctx, p)
+    let i = room.members.position(|m| m.uuid == id) else return
+    let me = room.members[i].copy()
+    var desk = try Desk.of(ctx, p)
+    let admin = try Admin.check(ctx, p)
+    try deal(ctx, p, mut desk, me, admin)
+    // Only an event, a command or a task may change an open menu, so a task does it.
+    if desk.view != 0 and (desk.rev != room.rev or (desk.page < pages.ROLE and not admin)) {
+        _ = try Redraw.after(ctx, TaskOn.Player(p), 1, 0, handle_bytes(p))
+    }
+    let now = try ctx.server_tick()
+    if room.phase == "running" {
+        if now >= desk.sent_on {
+            desk.sent_on = now + 200
+            let c = try Config.get(ctx)
+            try ctx.player_transfer(p, c.public_host, u32.wrap(c.game_port))
+        }
+    } else {
+        let (ready, all) = ready_count(room)
+        try ctx.player_send(p, text_bytes("{ready} of {all} ready  |  {world_line(room)}", "yellow"), true)
+    }
+    try desk.put(ctx, p)
+}
+
+fn deal(ctx: RegionCtx, p: Player, desk: mut Desk, me: Member, admin: bool) ! AbiError {
+    let sign = "{me.ready}/{admin}"
+    let hold = try ctx.player_inventory(p)
+    // The swap key moves an item to the off hand without an event to cancel.
+    let astray = not (try ctx.inventory_get(hold, 40)).is_empty()
+    if desk.dealt == sign and not astray { return }
+    for slot in 0..SLOTS { try ctx.inventory_set(hold, slot, []) }
+    try put(ctx, hold, 0, Icon { item: String("minecraft:compass"), name: String("Choose your role"), color: "aqua", lore: ["Click to say what you want to be"] }, "role")
+    try put(ctx, hold, 4, Icon { item: String("minecraft:book"), name: String("The next round"), color: "gold", lore: ["Click for the rules and the players"] }, "info")
+    try put(ctx, hold, 7, if me.ready {
+        Icon { item: String("minecraft:lime_concrete"), name: String("Ready"), color: "green", lore: ["Click if you aren't ready after all"] }
+    } else {
+        Icon { item: String("minecraft:red_concrete"), name: String("Not ready"), color: "red", lore: ["Click when you are ready"] }
+    }, "ready")
+    if admin { try put(ctx, hold, 8, Icon { item: String("minecraft:command_block"), name: String("Manhunt settings"), color: "light_purple", lore: ["Only admins have this"] }, "admin") }
+    desk.dealt = sign
+}
+
+fn put(ctx: RegionCtx, hold: Inventory, slot: u32, icon: own Icon, does: str) ! AbiError {
+    try ctx.inventory_set(hold, slot, try (try stack(ctx, icon, String(does))).build(ctx))
+}
+
+/// Handles a click with a hotbar item. Returns whether it was one of the lobby's.
+pub fn press(ctx: RegionCtx, p: Player, e: Event) -> bool ! AbiError {
+    let item = e.fields.find("item") else return false
+    let kind = mark_of(item) else return false
+    var desk = try Desk.of(ctx, p)
+    let now = try ctx.server_tick()
+    // One click can arrive both as a block and as an item use.
+    if now < desk.pressed + 4 { return true }
+    desk.pressed = now
+    try desk.put(ctx, p)
+    match kind {
+        "ready" => { try (Act { player: p.raw, uuid: try player_id(ctx, p), kind: String("ready"), page: 0, slot: 0, down: false, big: false }).send(ctx, To.Global, Delivery {}) },
+        "role" => { try open(ctx, p, pages.ROLE) },
+        "info" => { try open(ctx, p, pages.INFO) },
+        "admin" => { if try Admin.check(ctx, p) { try open(ctx, p, pages.PLAYERS) } },
+        _ => {},
+    }
+    return true
+}
+
+pub fn open(ctx: RegionCtx, p: Player, page: i32) ! AbiError {
+    let room = try Room.of(ctx)
+    let id = try player_id(ctx, p)
+    let i = room.members.position(|m| m.uuid == id)
+    let me = if let n = i { some(room.members[n].copy()) } else { none }
+    let kind = if pages.size(page) == 27 { "minecraft:generic_9x3" } else { "minecraft:generic_9x6" }
+    let top = try ctx.inventory_open_virtual(p, try ctx.id_resolve(REGISTRY_MENU, String(kind)), text_bytes(title(page), "dark_gray"))
+    var desk = try Desk.of(ctx, p)
+    desk.view = try ctx.inventory_track_virtual(top, 1)
+    desk.page = page
+    desk.rev = room.rev
+    try fill(ctx, top, page, room, me)
+    try desk.put(ctx, p)
+}
+
+fn handle_bytes(p: Player) -> List<u8> {
+    var out = List<u8>()
+    put_u64_le(mut out, p.raw)
+    return out
+}
+
+fn fill(ctx: RegionCtx, top: Inventory, page: i32, room: Room, me: Member?) ! AbiError {
+    var shown = Map<i32, bool>()
+    for c in cells(page, room, try settings(ctx), (try Presets.of(ctx)).list, me) {
+        try ctx.inventory_set(top, u32.wrap(c.slot), try (try stack(ctx, c.icon, String())).build(ctx))
+        shown.insert(c.slot, true)
+    }
+    for slot in 0..pages.size(page) { if not shown.contains(slot) { try ctx.inventory_set(top, u32.wrap(slot), []) } }
+}
+
+@task
+pub fn redraw(ctx: RegionCtx, who: List<u8>) ! AbiError {
+    let p = Player { raw: u64_le(who) }
+    if let err(e) = draw(ctx, p) { try calm(ctx, "menu", e) }
+}
+
+fn draw(ctx: RegionCtx, p: Player) ! AbiError {
+    var desk = try Desk.of(ctx, p)
+    if desk.view == 0 { return }
+    if desk.page < pages.ROLE and not try Admin.check(ctx, p) {
+        try ctx.inventory_close_virtual(p, desk.view)
+        return
+    }
+    let room = try Room.of(ctx)
+    if desk.rev == room.rev { return }
+    let id = try player_id(ctx, p)
+    let i = room.members.position(|m| m.uuid == id) else return
+    let top = try ctx.inventory_edit_virtual(p, desk.view)
+    try fill(ctx, top, desk.page, room, some(room.members[i].copy()))
+    desk.rev = room.rev
+    try desk.put(ctx, p)
+}
+
+/// Handles what happened to one of the lobby's own menus.
+pub fn menu(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let view = e.get<i64>("view") else return
+    let phase = e.get<i32>("phase") else return
+    var desk = try Desk.of(ctx, p)
+    if view != desk.view { return }
+    if phase == 2 or phase == 3 {
+        desk.view = 0
+        try desk.put(ctx, p)
+        return
+    }
+    if phase != 1 { return }
+    let slot = e.get<i32>("slot") else return
+    let button = e.get<i32>("button") else return
+    let action = e.get<i32>("action") else return
+    if slot < 0 or slot >= pages.size(desk.page) or action > 1 or button > 1 { return }
+    var a = Act { player: p.raw, uuid: try player_id(ctx, p), kind: String("menu"), page: desk.page, slot: slot, down: button == 1, big: action == 1 }
+    if desk.page == pages.INFO { return }
+    if desk.page == pages.ROLE {
+        let pref = pref_at(slot) else return
+        a.kind = String("pref")
+        a.slot = pref
+        try a.send(ctx, To.Global, Delivery {})
+        return
+    }
+    if slot == pages.CLOSE {
+        try ctx.inventory_close_virtual(p, view)
+        return
+    }
+    if slot >= pages.NAV and slot <= pages.NAV + pages.PRESETS {
+        if not try Admin.check(ctx, p) { return }
+        desk.page = slot - pages.NAV
+        let room = try Room.of(ctx)
+        let top = try ctx.inventory_edit_virtual(p, view)
+        try ctx.inventory_set_virtual_title(top, text_bytes(title(desk.page), "dark_gray"))
+        try fill(ctx, top, desk.page, room, none)
+        desk.rev = room.rev
+        try desk.put(ctx, p)
+        return
+    }
+    try a.send(ctx, To.Global, Delivery {})
+}

@@ -1,0 +1,70 @@
+/// Text and items as the client shows them.
+module src.look
+
+import calcite.{AbiError, RegionCtx, STATUS_STALE_HANDLE}
+import calcite.items.{ItemEdit, new_item}
+import calcite.kit
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag}
+
+/// The key in an item's custom data that says what a click on it does.
+pub const MARK: str = "act"
+
+pub fn text(words: String, color: str) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("text"), Tag.String(words.copy()))
+    m.insert(String("color"), Tag.String(String(color)))
+    m.insert(String("italic"), Tag.Byte(0))
+    return Tag.Compound(m)
+}
+
+pub fn text_bytes(words: String, color: str) -> List<u8> {
+    return to_bytes(text(words, color))
+}
+
+pub struct Icon {
+    pub item: String
+    pub name: String
+    pub color: str = "white"
+    pub lore: List<String> = []
+    pub glint: bool = false
+    pub count: i32 = 1
+}
+
+/// The stack for `icon`, marked with `act` unless that is empty.
+pub fn stack(ctx: RegionCtx, icon: Icon, act: String) -> ItemEdit ! AbiError {
+    var item = try new_item(icon.item.copy(), icon.count)
+    try item.set("custom_name", text(icon.name, icon.color))
+    var lines = List<Tag>()
+    for line in icon.lore { lines.push(text(line, "gray")) }
+    if not lines.is_empty() { try item.set("lore", Tag.List(lines)) }
+    if icon.glint { try item.glint(true) }
+    if not act.is_empty() { try item.put_tag(ctx, String(MARK), Tag.String(act.copy())) }
+    return item
+}
+
+/// What `stack` marked the item with, or none for any other item.
+pub fn mark_of(item: Tag) -> String? {
+    let Tag.Compound(root) = item else return none
+    let parts = root.find("components") else return none
+    let Tag.Compound(components) = parts else return none
+    let custom = components.find("minecraft:custom_data") else return none
+    let Tag.Compound(data) = custom else return none
+    let mark = data.find("manhunt:act") else return none
+    let Tag.String(act) = mark else return none
+    return some(act.copy())
+}
+
+/// Minutes and seconds, or hours too from one hour.
+pub fn clock(seconds: i64) -> String {
+    let s = seconds.max(0)
+    let two = |n: i64| if n < 10 { "0{n}" } else { "{n}" }
+    if s >= 3600 { return "{s / 3600}:{two(s / 60 % 60)}:{two(s % 60)}" }
+    return "{s / 60}:{two(s % 60)}"
+}
+
+/// Takes a failure for one player without failing the call, as the host stops a plugin after a few
+/// of those. A dead or departed player's handle is stale, which happens in every round.
+pub fn calm(ctx: RegionCtx, what: str, e: AbiError) ! AbiError {
+    if e.code != STATUS_STALE_HANDLE { try kit.log(ctx, 3, "{what}: {e.name()}") }
+}

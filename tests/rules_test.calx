@@ -1,0 +1,247 @@
+module tests.rules_test
+
+import src.model.{Need, Request, Settings}
+import src.luck
+import src.pages
+import src.presets
+import src.rules.{Found, Winner, after_death, ends_locate, harmful, next_target, read_far_land, read_locate, read_pregen, refusal, round_leftovers, winner}
+import src.state.{HUNTER, Member, Preset, RUNNER, Room, SPECTATOR, voice_rule}
+
+@test
+fn lives_run_out() {
+    assert(after_death(3).lives == 2 and not after_death(3).out)
+    assert(after_death(1).lives == 0 and after_death(1).out)
+    assert(after_death(0).lives == 0)
+}
+
+@test
+fn winners() {
+    assert(winner(false, 1, 10, 0) == none)
+    assert(winner(false, 0, 10, 0) == some(Winner.Hunters))
+    assert(winner(false, 1, 1200, 1200) == some(Winner.Hunters))
+    assert(winner(false, 1, 1199, 1200) == none)
+    assert(winner(true, 0, 5000, 1200) == some(Winner.Runners))
+}
+
+@test
+fn compass_cycles() {
+    let two: List<String> = ["a", "b"]
+    assert(next_target(two, "a") == some(String("b")))
+    assert(next_target(two, "b") == some(String("a")))
+    assert(next_target(two, "gone") == some(String("a")))
+    assert(next_target([], "a") == none)
+}
+
+@test
+fn structures_are_checked() {
+    let s = Settings.fresh()
+    let need = Need { id: "minecraft:stronghold", on: true, reach: 2500 }
+    let over = String("minecraft:overworld")
+    let nether = String("minecraft:the_nether")
+    assert(refusal(need, over, s, none) != none)
+    assert(refusal(need, over, s, some(Found { dimension: over.copy(), x: 1500, z: -900 })) == none)
+    assert(refusal(need, over, s, some(Found { dimension: nether.copy(), x: 10, z: 10 })) != none)
+    assert(refusal(need, over, s, some(Found { dimension: over.copy(), x: 2437, z: 0 })) != none)
+    assert(refusal(need, over, s, some(Found { dimension: over.copy(), x: 2400, z: 2400 })) != none)
+    assert(refusal(need, nether, s, some(Found { dimension: nether.copy(), x: 700, z: 0 })) != none)
+    let off = Need { id: "minecraft:mansion", on: false, reach: 1 }
+    assert(refusal(off, over, s, none) == none)
+}
+
+@test
+fn reads_locate() {
+    let over = String("minecraft:overworld")
+    let heard = "[10:43:33] [Server thread/INFO]: System chat: The nearest #minecraft:village (minecraft:village_plains) is at [752, ~, -352] (830 blocks away)"
+    let found = read_locate(heard, over) else panic("no position")
+    assert(found.x == 752 and found.z == -352 and found.dimension == over)
+    let other = read_locate("System chat: The nearest minecraft:fortress in minecraft:the_nether is at [1, ~, 2] (2 blocks away)", over) else panic("no position")
+    assert(other.dimension == "minecraft:the_nether")
+    assert(read_locate("[10:43:33] [Server thread/INFO]: Done", over) == none)
+    assert(ends_locate(heard) and not ends_locate("[10:43:33] [Server thread/INFO]: Locating element x took 4 ms"))
+}
+
+@test
+fn settings_survive_json() {
+    var r = Request()
+    r.settings = Settings.fresh()
+    r.settings.lives = 7
+    r.settings.needs[4].on = true
+    let ok(back) = Request.from_json_text(r.to_json_text()) else panic("json")
+    assert(back.settings.lives == 7 and back.settings.needs[4].on)
+    assert(back.settings.world_key() == r.settings.world_key())
+    assert(back.settings.world_key() != Settings.fresh().world_key())
+}
+
+@test
+fn menu_edits_stay_in_range() {
+    var s = Settings.fresh()
+    assert(pages.edit(mut s, pages.RULES, 10, false, false))
+    assert(s.lives == 4)
+    assert(pages.edit(mut s, pages.RULES, 10, true, true))
+    assert(s.lives == 1)
+    assert(not pages.edit(mut s, pages.RULES, 10, true, false))
+    assert(pages.edit(mut s, pages.RULES, 16, false, false))
+    assert(not s.runner_becomes_hunter)
+    assert(not pages.edit(mut s, pages.RULES, 44, false, false))
+}
+
+@test
+fn a_structure_can_be_switched_and_moved() {
+    var s = Settings.fresh()
+    let before = s.world_key()
+    assert(pages.edit(mut s, pages.STRUCTURES, 1, false, false))
+    assert(not s.needs[0].on)
+    assert(s.world_key() != before)
+    assert(pages.edit(mut s, pages.STRUCTURES, 1, false, false))
+    assert(pages.edit(mut s, pages.STRUCTURES, 10, true, false))
+    assert(s.needs[0].reach == 1250)
+    // The seventh structure starts the second row.
+    assert(pages.edit(mut s, pages.STRUCTURES, 19, false, false))
+    assert(s.needs[6].on)
+}
+
+@test
+fn no_page_uses_a_slot_twice() {
+    let room = Room { members: [Member { uuid: "a", name: "A" }], section_store: true, voice: true, lss: true }
+    let s = Settings.fresh()
+    var saved = List<Preset>()
+    loop {
+        let name = presets.free_name(saved)
+        if not presets.store(mut saved, name, s) { break }
+    }
+    assert(saved.len() == presets.MOST)
+    for page in [pages.PLAYERS, pages.RULES, pages.WORLD, pages.STRUCTURES, pages.EVENTS, pages.ROUND, pages.TAUNT, pages.PRESETS, pages.ROLE, pages.INFO] {
+        var seen = List<i32>()
+        for c in pages.cells(page, room, s, saved, none) {
+            assert(c.slot >= 0 and c.slot < pages.size(page))
+            assert(not seen.contains(c.slot))
+            seen.push(c.slot)
+        }
+    }
+}
+
+@test
+fn a_round_clears_only_its_own_folders() {
+    for path in round_leftovers() {
+        assert(not path.is_empty() and not path.starts_with("/") and not path.contains(".."))
+    }
+}
+
+@test
+fn settings_from_an_older_version_keep_their_values() {
+    let ok(s) = Settings.from_json_text(String("\{\"lives\":7\}")) else fail_test()
+    assert(s.lives == 7)
+    assert(s.taunt)
+}
+
+fn fail_test() -> never { panic("the settings didn't read") }
+
+@test
+fn bad_ground() {
+    for bad in ["minecraft:lava[level=0]", "minecraft:water[level=0]", "minecraft:magma_block", "minecraft:powder_snow", "minecraft:sweet_berry_bush[age=1]", "minecraft:oak_leaves[distance=1]", "minecraft:nether_portal[axis=x]"] { assert(harmful(bad)) }
+    for good in ["minecraft:air", "minecraft:grass_block[snowy=false]", "minecraft:sand", "minecraft:short_grass", "minecraft:snow[layers=1]", "minecraft:stone"] { assert(not harmful(good)) }
+}
+
+@test
+fn presets_keep_their_settings() {
+    var list = List<Preset>()
+    var s = Settings.fresh()
+    s.lives = 7
+    assert(presets.store(mut list, "Fast", s))
+    s.lives = 1
+    assert(presets.store(mut list, "Other", s))
+    assert(presets.read(list[presets.find(list, "fast")!])!.lives == 7)
+    // The same name in other capitals replaces it.
+    assert(presets.store(mut list, "FAST", s))
+    assert(list.len() == 2 and presets.read(list[0])!.lives == 1)
+    assert(presets.free_name(list) == "Preset 1")
+    assert(presets.clean("   ") == none)
+    assert(presets.clean("  With friends ") == some(String("With friends")))
+    assert(presets.clean("x".repeat(80))!.len() == 32)
+}
+
+@test
+fn pregen_lines() {
+    let world = "minecraft:overworld"
+    assert(read_pregen("[11:40:33] [Server thread/INFO]: Pregen minecraft:overworld: 5859 of 97344 chunks (6.02%), 1234 a second", world) == some(6))
+    assert(read_pregen("Pregen minecraft:overworld: 97344 of 97344 chunks (100.00%)", world) == some(99))
+    assert(read_pregen("Pregen minecraft:overworld done: 97344 chunks in 1 m 40 s, 970 a second", world) == some(100))
+    assert(read_pregen("Pregen minecraft:the_nether: 5 of 10 chunks", world) == none)
+    assert(read_pregen("System chat: Paused pregen in minecraft:overworld", world) == none)
+}
+
+@test
+fn voice_follows_the_settings() {
+    var s = Settings.fresh()
+    s.voice_distance = 24
+    let (hunters, _, far) = voice_rule(s, "hunt", HUNTER)
+    let (runners, heard, _) = voice_rule(s, "hunt", RUNNER)
+    assert(hunters != 0 and runners != 0 and hunters != runners and not heard and far == 24)
+    assert(voice_rule(s, "hunt", SPECTATOR) == (0, true, 24))
+    for phase in ["gather", "over"] { for role in [HUNTER, RUNNER, SPECTATOR] { assert(voice_rule(s, String(phase), role) == (0, false, 24)) } }
+    s.voice_hunters = false
+    s.voice_runners = false
+    s.voice_ghosts = false
+    for role in [HUNTER, RUNNER, SPECTATOR] { assert(voice_rule(s, "hunt", role) == (0, false, 24)) }
+}
+
+@test
+fn voice_settings_need_the_plugin() {
+    let without = Room {}
+    let with = Room { voice: true }
+    let s = Settings.fresh()
+    let saved = List<Preset>()
+    assert(pages.cells(pages.TAUNT, with, s, saved, none).len() == pages.cells(pages.TAUNT, without, s, saved, none).len() + 4)
+    assert(pages.missing(without, pages.TAUNT, 28) and not pages.missing(with, pages.TAUNT, 28))
+    assert(not pages.missing(without, pages.TAUNT, 10) and not pages.missing(without, pages.PRESETS, 28))
+}
+
+@test
+fn far_land_lines() {
+    let world = "minecraft:overworld"
+    assert(read_far_land("[12:14:20] [Plugin Host/INFO]: [lss] lss: pregen minecraft:overworld 1250/2401 (52%, ~125 chunks/s, pace=48/tick)", world) == some(52))
+    assert(read_far_land("lss: started LOD pregen for minecraft:overworld radius=156 chunks", world) == some(0))
+    assert(read_far_land("lss: pregen complete for minecraft:overworld: 2401/2401 chunks (r=24, missed=0) in 9s", world) == some(100))
+    assert(read_far_land("lss: pregen stopped; world minecraft:overworld unavailable (code=3)", world) == some(-1))
+    assert(read_far_land("lss: pregen minecraft:the_nether 5/10 (50%", world) == none)
+    assert(read_far_land("Pregen minecraft:overworld done: 97344 chunks", world) == none)
+    assert(pages.missing(Room {}, pages.WORLD, pages.FAR_LAND) and not pages.missing(Room { lss: true }, pages.WORLD, pages.FAR_LAND))
+}
+
+@test
+fn hunters_hurting_each_other_is_a_choice() {
+    var s = Settings.fresh()
+    assert(not s.hunter_pvp)
+    assert(pages.edit(mut s, pages.RULES, 32, false, false) and s.hunter_pvp)
+    let ok(old) = Settings.from_json_text(#"{"lives":5}"#) else { panic("an old preset must still load") }
+    assert(old.lives == 5 and not old.hunter_pvp)
+}
+
+
+@test
+fn a_choice_is_remembered() {
+    var room = Room {}
+    assert(room.choice(String("a")) == pages.PREF_ANY)
+    room.choose(String("a"), pages.PREF_SPECTATOR)
+    room.choose(String("b"), pages.PREF_RUNNER)
+    assert(room.choice(String("a")) == pages.PREF_SPECTATOR and room.choice(String("b")) == pages.PREF_RUNNER)
+    room.choose(String("a"), pages.PREF_ANY)
+    assert(room.choice(String("a")) == pages.PREF_ANY and room.choices.len() == 2)
+}
+
+@test
+fn dream_luck_turns_only_unlucky_rolls() {
+    let trade = String(luck.TRADES)
+    let gravel = luck.stack("minecraft:gravel", 9)
+    let pearl = luck.stack("minecraft:ender_pearl", 3)
+    // 14.2% of the trades that gave something else become pearls, whoever trades.
+    assert(luck.better(trade.copy(), [gravel.copy()], false, 0.1420, 4) == some([luck.stack("minecraft:ender_pearl", 4)]))
+    assert(luck.better(trade.copy(), [gravel], false, 0.1421, 4) == none)
+    assert(luck.better(trade, [pearl], false, 0.0, 4) == none)
+    for (table, item) in [(luck.BLAZE, "minecraft:blaze_rod"), (luck.ENDERMAN, "minecraft:ender_pearl")] {
+        assert(luck.better(String(table), [], true, 0.3836, 2) == some([luck.stack(item, 1)]))
+        assert(luck.better(String(table), [], true, 0.3837, 2) == none)
+        assert(luck.better(String(table), [], false, 0.0, 2) == none)
+        assert(luck.better(String(table), [luck.stack(item, 2)], true, 0.0, 2) == none)
+    }
+}

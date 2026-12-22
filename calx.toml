@@ -1,0 +1,8 @@
+[package]
+name = "manhunt"
+version = "0.1.0"
+description = "Minecraft Manhunt for Calcite"
+allow_unsafe_modules = ["calcite.abi"]
+
+[dependencies]
+calcite = { path = ".deps/calcite/plugins/sdk" }

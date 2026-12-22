@@ -1,0 +1,25 @@
+/// Player IDs as text, which every file and record here uses.
+module src.ids
+
+import calcite.{AbiError, Player, PlayerInfo, RegionCtx}
+
+fn hex(n: u64, digits: u32) -> String {
+    let letters = "0123456789abcdef"
+    var out = String()
+    for i in 0..digits {
+        let nibble = usize.wrap((n >> ((digits - 1 - i) * 4)) & 15)
+        out.push_str(letters[nibble..nibble + 1])
+    }
+    return out
+}
+
+pub fn uuid_text(most: u64, least: u64) -> String {
+    return "{hex(most >> 32, 8)}-{hex(most >> 16, 4)}-{hex(most, 4)}-{hex(least >> 48, 4)}-{hex(least, 12)}"
+}
+
+pub fn id_of(info: PlayerInfo) -> String { return uuid_text(info.uuid_most, info.uuid_least) }
+
+pub fn player_id(ctx: RegionCtx, p: Player) -> String ! AbiError {
+    let id = try ctx.player_uuid(p)
+    return uuid_text(id.most, id.least)
+}

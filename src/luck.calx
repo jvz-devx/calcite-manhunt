@@ -1,0 +1,45 @@
+/// Dream Luck: the drop rates of six of Dream's speedrun streams from October 2020, as the
+/// speedrun.com moderators counted them. 42 of 262 piglin trades gave ender pearls, and 211 of 305
+/// blazes dropped a rod. Vanilla rolls first, and some of the rolls
+/// without luck are turned into lucky ones. `src/loot.calx` puts this on the server's loot tables.
+module src.luck
+
+import std.nbt.{Tag}
+
+pub const TRADES: str = "minecraft:gameplay/piglin_bartering"
+pub const BLAZE: str = "minecraft:entities/blaze"
+pub const ENDERMAN: str = "minecraft:entities/enderman"
+
+const PEARL: str = "minecraft:ender_pearl"
+const PEARL_ODDS: f64 = 42.0 / 262.0
+/// Vanilla's odds of a pearl: a weight of 10 in 469.
+const PEARL_VANILLA: f64 = 10.0 / 469.0
+/// Blaze rods, and here also the pearls of endermen, which had ordinary luck in those streams.
+const DROP_ODDS: f64 = 211.0 / 305.0
+const DROP_VANILLA: f64 = 0.5
+
+pub fn stack(item: str, count: i32) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("id"), Tag.String(String(item)))
+    m.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+fn is_a(given: Tag, item: str) -> bool {
+    let Tag.Compound(m) = given else return false
+    if let Tag.String(id) = m.find("id") { return id == item }
+    return false
+}
+
+/// What replaces vanilla's `rolled` stacks, or none to leave them. `roll` is from 0 to 1, and `pearls`
+/// is how many a lucky trade gives. A roll that was lucky already stays, so the odds come out at
+/// Dream's: with a chance of (his - vanilla's) / (1 - vanilla's), one that wasn't is turned.
+pub fn better(table: String, rolled: List<Tag>, runner: bool, roll: f64, pearls: i32) -> List<Tag>? {
+    if table == TRADES {
+        if rolled.any(|s| is_a(s, PEARL)) or roll >= (PEARL_ODDS - PEARL_VANILLA) / (1.0 - PEARL_VANILLA) { return none }
+        return some([stack(PEARL, pearls)])
+    }
+    // Only a runner's kill is lucky. What looting added stays as it is.
+    if not runner or not rolled.is_empty() or roll >= (DROP_ODDS - DROP_VANILLA) / (1.0 - DROP_VANILLA) { return none }
+    return some([stack(if table == BLAZE { "minecraft:blaze_rod" } else { PEARL }, 1)])
+}

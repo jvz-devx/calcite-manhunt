@@ -1,0 +1,210 @@
+/// What the plugin remembers between calls.
+module src.state
+
+import calcite.{AbiError}
+import calcite.attrs.{Access, Owner, config, nbt, permission, save, session}
+import calcite.kit.{TickCtx}
+import src.model.{Settings}
+
+@config
+pub struct Config {
+    /// `lobby` or `game`. The launcher writes this file.
+    pub role: String = "lobby"
+    /// The address players reach both servers at.
+    pub public_host: String = "127.0.0.1"
+    pub lobby_port: i32 = 25565
+    pub game_port: i32 = 25566
+}
+
+@permission("manhunt.admin", default: Access.Op, level: 2)
+pub struct Admin {}
+
+/// The lobby's settings, as the JSON the launcher reads too.
+@save(per: Owner.Global)
+pub struct Chosen {
+    pub json: String = ""
+}
+
+pub fn settings<C: TickCtx>(ctx: C) -> Settings ! AbiError {
+    let text = (try Chosen.of(ctx)).json
+    if text.is_empty() { return Settings.fresh() }
+    return match Settings.from_json_text(text) {
+        ok(s) => s,
+        err(_) => Settings.fresh(),
+    }
+}
+
+@nbt
+pub struct Preset {
+    pub name: String
+    pub json: String
+}
+
+/// The admins' saved settings.
+@save(per: Owner.Global)
+pub struct Presets {
+    pub list: List<Preset> = []
+}
+
+/// What a player last said they want to be, which outlasts their trips to the round server.
+@nbt
+pub struct Choice {
+    pub uuid: String
+    pub pref: i32
+}
+
+/// A player in the lobby.
+@nbt
+pub struct Member {
+    pub uuid: String
+    pub name: String
+    pub pref: i32 = 0
+    pub ready: bool = false
+    pub chosen: bool = false
+}
+
+impl Room {
+    /// What this player last chose, or no preference.
+    pub fn choice(self, uuid: String) -> i32 {
+        let i = self.choices.position(|c| c.uuid == uuid) else return 0
+        return self.choices[i].pref
+    }
+
+    pub fn choose(mut self, uuid: String, pref: i32) {
+        if let i = self.choices.position(|c| c.uuid == uuid) { self.choices[i].pref = pref } else { self.choices.push(Choice { uuid: uuid.copy(), pref: pref }) }
+    }
+}
+
+/// The lobby as everyone sees it. Only the global instance writes it.
+@session(per: Owner.Global)
+pub struct Room {
+    pub members: List<Member> = []
+    pub choices: List<Choice> = []
+    pub phase: String = ""
+    pub attempt: i32 = 0
+    pub world: String = ""
+    pub detail: String = ""
+    pub pregen: i32 = -1
+    pub far_land: i32 = -1
+    pub lss: bool = false
+    pub section_store: bool = false
+    pub voice: bool = false
+    /// Goes up with each change, so an open menu knows to redraw.
+    pub rev: i64 = 1
+    /// The tick of a settings change the launcher hasn't been told of, or 0.
+    pub dirty: i64 = 1
+    /// Until this tick a second press on Start skips the ready check.
+    pub armed: i64 = 0
+    /// Until this tick a sent request is still on its way.
+    pub sent: i64 = 0
+}
+
+/// A lobby player's hotbar and open menu. Only their region writes it.
+@session(per: Owner.Player)
+pub struct Desk {
+    pub dealt: String = ""
+    pub pressed: i64 = 0
+    pub view: i64 = 0
+    pub page: i32 = 0
+    pub rev: i64 = 0
+    pub sent_on: i64 = 0
+}
+
+pub const HUNTER: i32 = 0
+pub const RUNNER: i32 = 1
+pub const SPECTATOR: i32 = 2
+
+@nbt
+pub struct Fighter {
+    pub uuid: String
+    pub name: String
+    pub role: i32 = 0
+    pub lives: i32 = 0
+}
+
+/// The round being played. Only the global instance writes it.
+@save(per: Owner.Global)
+pub struct Play {
+    pub id: String = ""
+    /// `gather`, `headstart`, `hunt`, `over` or `leave`, or empty before the first round.
+    pub phase: String = ""
+    pub json: String = ""
+    /// Ticks in this phase, and in the hunt so far.
+    pub since: i64 = 0
+    /// How long all runners have been here before the start, in ticks.
+    pub together: i64 = 0
+    pub elapsed: i64 = 0
+    pub fighters: List<Fighter> = []
+    pub spectators: List<String> = []
+    pub result: String = ""
+    pub runners_won: bool = false
+    pub next_event: i64 = 0
+    pub jammed_until: i64 = 0
+    /// The x, y and z where the first one landed, or empty.
+    pub landing: List<i32> = []
+}
+
+impl Play {
+    pub fn settings(self) -> Settings {
+        return match Settings.from_json_text(self.json) {
+            ok(s) => s,
+            err(_) => Settings.fresh(),
+        }
+    }
+
+    pub fn fighter(self, uuid: String) -> Fighter? {
+        let i = self.fighters.position(|f| f.uuid == uuid) else return none
+        return some(self.fighters[i].copy())
+    }
+}
+
+/// Where a runner was last seen in one world.
+@nbt
+pub struct Trace {
+    pub uuid: String
+    pub world: u64
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@session(per: Owner.Global)
+pub struct Trail {
+    pub traces: List<Trace> = []
+    pub bar: u64 = 0
+    pub board: u64 = 0
+}
+
+/// How far a player has come in the round. Only their region writes it.
+@save(per: Owner.Player)
+pub struct Body {
+    pub round: String = ""
+    pub role: i32 = -1
+    /// `platform`, `ground` or `watching`.
+    pub stage: String = ""
+    pub target: String = ""
+    pub told_end: bool = false
+}
+
+/// What a round player's compass shows now, so it's only written when that changes.
+@session(per: Owner.Player)
+pub struct Needle {
+    pub slot: i32 = -1
+    pub shown: String = ""
+    pub sent_on: i64 = 0
+    pub horn: i32 = -1
+    pub taunt_from: i64 = 0
+    /// The voice rule this player was last given, and the tick to repeat it.
+    pub voice: String = ""
+    pub voice_on: i64 = 0
+    /// The role whose team they were put on since they came in. After a crash the world's teams can be older than `Body`.
+    pub team: i32 = -1
+}
+
+/// How the voice chat treats a player: their team or 0, whether only spectators hear them, and how
+/// far their voice carries. Before and after the game everyone talks normally.
+pub fn voice_rule(s: Settings, phase: String, role: i32) -> (i32, bool, i32) {
+    if phase != "headstart" and phase != "hunt" { return (0, false, s.voice_distance) }
+    let team = if (role == RUNNER and s.voice_runners) or (role == HUNTER and s.voice_hunters) { role + 1 } else { 0 }
+    return (team, role == SPECTATOR and s.voice_ghosts, s.voice_distance)
+}

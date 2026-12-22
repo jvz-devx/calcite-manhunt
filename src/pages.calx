@@ -1,0 +1,384 @@
+/// The menus: what is in each slot, and what a click there changes. No server calls here.
+module src.pages
+
+import src.look.{Icon, clock}
+import src.model.{Settings, structures}
+import src.presets
+import src.state.{Member, Preset, Room}
+
+pub const PLAYERS: i32 = 0
+pub const RULES: i32 = 1
+pub const WORLD: i32 = 2
+pub const STRUCTURES: i32 = 3
+pub const EVENTS: i32 = 4
+pub const ROUND: i32 = 5
+pub const TAUNT: i32 = 6
+pub const PRESETS: i32 = 7
+/// The menus everyone may open.
+pub const ROLE: i32 = 10
+pub const INFO: i32 = 11
+
+pub const NAV: i32 = 45
+pub const CLOSE: i32 = 53
+pub const RANDOM: i32 = 40
+pub const START: i32 = 20
+pub const STOP: i32 = 22
+pub const RESEED: i32 = 24
+pub const DEFAULTS: i32 = 38
+pub const SAVE: i32 = 42
+/// The switch that only shows where the Section Store plugin is installed.
+pub const STORE: i32 = 33
+/// And the one that needs LSS.
+pub const FAR_LAND: i32 = 29
+const SHOWN_PLAYERS: usize = 36
+
+pub const PREF_ANY: i32 = 0
+pub const PREF_RUNNER: i32 = 1
+pub const PREF_HUNTER: i32 = 2
+pub const PREF_SPECTATOR: i32 = 3
+
+pub struct Cell {
+    pub slot: i32
+    pub icon: Icon
+}
+
+/// One setting with a slot of its own.
+struct Knob {
+    page: i32
+    slot: i32
+    key: str
+    label: str
+    item: str
+    low: i32
+    high: i32
+    step: i32
+    unit: str
+}
+
+fn knobs() -> List<Knob> {
+    return [
+        Knob { page: RULES, slot: 10, key: "lives", label: "Runner lives", item: "minecraft:totem_of_undying", low: 1, high: 20, step: 1, unit: "" },
+        Knob { page: RULES, slot: 12, key: "headstart", label: "Head start", item: "minecraft:feather", low: 0, high: 900, step: 15, unit: "s" },
+        Knob { page: RULES, slot: 14, key: "time_limit", label: "Time limit", item: "minecraft:clock", low: 0, high: 480, step: 15, unit: "min" },
+        Knob { page: RULES, slot: 16, key: "runner_becomes_hunter", label: "Dead runner becomes a hunter", item: "minecraft:iron_sword", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: RULES, slot: 28, key: "late_join_hunts", label: "Late players join as hunters", item: "minecraft:oak_door", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: RULES, slot: 30, key: "dream_luck", label: "Dream Luck", item: "minecraft:ender_pearl", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: RULES, slot: 32, key: "hunter_pvp", label: "Hunters can hurt each other", item: "minecraft:iron_axe", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: WORLD, slot: 11, key: "border", label: "Overworld border", item: "minecraft:grass_block", low: 1000, high: 20000, step: 500, unit: "blocks" },
+        Knob { page: WORLD, slot: 13, key: "nether_border", label: "Nether border", item: "minecraft:netherrack", low: 500, high: 10000, step: 250, unit: "blocks" },
+        Knob { page: WORLD, slot: 15, key: "attempts", label: "Seeds to try", item: "minecraft:wheat_seeds", low: 10, high: 500, step: 10, unit: "" },
+        Knob { page: WORLD, slot: FAR_LAND, key: "far_land", label: "Prepare distant land for Voxy", item: "minecraft:spyglass", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: WORLD, slot: 31, key: "pregen", label: "Pregenerate the world", item: "minecraft:map", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: WORLD, slot: STORE, key: "section_store", label: "Section Store world", item: "minecraft:barrel", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: EVENTS, slot: 4, key: "event_every", label: "Time between events", item: "minecraft:clock", low: 0, high: 1800, step: 30, unit: "s" },
+        Knob { page: EVENTS, slot: 19, key: "supply_drop", label: "Supply drop", item: "minecraft:chest", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: EVENTS, slot: 21, key: "speed_boost", label: "Speed for everyone", item: "minecraft:sugar", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: EVENTS, slot: 23, key: "compass_jam", label: "Compass jam", item: "minecraft:recovery_compass", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: EVENTS, slot: 25, key: "reveal", label: "Runners glow", item: "minecraft:glow_ink_sac", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: TAUNT, slot: 10, key: "taunt", label: "Voice taunts", item: "minecraft:goat_horn", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: TAUNT, slot: 12, key: "taunt_hunters", label: "Hunters may taunt too", item: "minecraft:iron_sword", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: TAUNT, slot: 14, key: "taunt_length", label: "Everyone hears you for", item: "minecraft:note_block", low: 3, high: 60, step: 1, unit: "s" },
+        Knob { page: TAUNT, slot: 16, key: "taunt_wait", label: "Time between taunts", item: "minecraft:clock", low: 0, high: 900, step: 15, unit: "s" },
+        Knob { page: TAUNT, slot: 28, key: "voice_ghosts", label: "Only spectators hear spectators", item: "minecraft:ender_eye", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: TAUNT, slot: 30, key: "voice_hunters", label: "Hunters hear each other everywhere", item: "minecraft:iron_helmet", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: TAUNT, slot: 32, key: "voice_runners", label: "Runners hear each other everywhere", item: "minecraft:diamond_boots", low: 0, high: 1, step: 1, unit: "bool" },
+        Knob { page: TAUNT, slot: 34, key: "voice_distance", label: "A voice carries", item: "minecraft:sculk_sensor", low: 8, high: 128, step: 8, unit: "blocks" },
+    ]
+}
+
+fn int(on: bool) -> i32 { return if on { 1 } else { 0 } }
+
+fn value(s: Settings, key: str) -> i32 {
+    return match key {
+        "lives" => s.lives,
+        "headstart" => s.headstart,
+        "time_limit" => s.time_limit,
+        "runner_becomes_hunter" => int(s.runner_becomes_hunter),
+        "late_join_hunts" => int(s.late_join_hunts),
+        "hunter_pvp" => int(s.hunter_pvp),
+        "border" => s.border,
+        "nether_border" => s.nether_border,
+        "attempts" => s.attempts,
+        "event_every" => s.event_every,
+        "supply_drop" => int(s.supply_drop),
+        "speed_boost" => int(s.speed_boost),
+        "compass_jam" => int(s.compass_jam),
+        "reveal" => int(s.reveal),
+        "taunt" => int(s.taunt),
+        "taunt_hunters" => int(s.taunt_hunters),
+        "taunt_length" => s.taunt_length,
+        "taunt_wait" => s.taunt_wait,
+        "voice_ghosts" => int(s.voice_ghosts),
+        "voice_hunters" => int(s.voice_hunters),
+        "voice_runners" => int(s.voice_runners),
+        "voice_distance" => s.voice_distance,
+        "dream_luck" => int(s.dream_luck),
+        "pregen" => int(s.pregen),
+        "far_land" => int(s.far_land),
+        "section_store" => int(s.section_store),
+        _ => 0,
+    }
+}
+
+fn assign(s: mut Settings, key: str, to: i32) {
+    match key {
+        "lives" => { s.lives = to },
+        "headstart" => { s.headstart = to },
+        "time_limit" => { s.time_limit = to },
+        "runner_becomes_hunter" => { s.runner_becomes_hunter = to != 0 },
+        "late_join_hunts" => { s.late_join_hunts = to != 0 },
+        "hunter_pvp" => { s.hunter_pvp = to != 0 },
+        "border" => { s.border = to },
+        "nether_border" => { s.nether_border = to },
+        "attempts" => { s.attempts = to },
+        "event_every" => { s.event_every = to },
+        "supply_drop" => { s.supply_drop = to != 0 },
+        "speed_boost" => { s.speed_boost = to != 0 },
+        "compass_jam" => { s.compass_jam = to != 0 },
+        "reveal" => { s.reveal = to != 0 },
+        "taunt" => { s.taunt = to != 0 },
+        "taunt_hunters" => { s.taunt_hunters = to != 0 },
+        "taunt_length" => { s.taunt_length = to },
+        "taunt_wait" => { s.taunt_wait = to },
+        "voice_ghosts" => { s.voice_ghosts = to != 0 },
+        "voice_hunters" => { s.voice_hunters = to != 0 },
+        "voice_runners" => { s.voice_runners = to != 0 },
+        "voice_distance" => { s.voice_distance = to },
+        "dream_luck" => { s.dream_luck = to != 0 },
+        "pregen" => { s.pregen = to != 0 },
+        "far_land" => { s.far_land = to != 0 },
+        "section_store" => { s.section_store = to != 0 },
+        _ => {},
+    }
+}
+
+// Structure `i` has its switch here and its distance one row down.
+fn structure_slot(i: i32) -> i32 {
+    return if i < 6 { 1 + i } else { 19 + i - 6 }
+}
+
+/// Changes what the clicked slot stands for. `down` is a right click and `big` a shift click.
+/// Returns whether anything changed.
+pub fn edit(s: mut Settings, page: i32, slot: i32, down: bool, big: bool) -> bool {
+    if page == STRUCTURES {
+        for (i, kind) in structures().enumerate() {
+            let at = structure_slot(i32.wrap(i))
+            if slot != at and slot != at + 9 { continue }
+            let n = s.needs.position(|n| n.id == kind.id) else return false
+            if slot == at {
+                s.needs[n].on = not s.needs[n].on
+                return true
+            }
+            let step = if big { 1000 } else { 250 }
+            let before = s.needs[n].reach
+            let after = if down { before - step } else { before + step }
+            s.needs[n].reach = after.max(250).min(10000)
+            return s.needs[n].reach != before
+        }
+        return false
+    }
+    for k in knobs() {
+        if k.page != page or k.slot != slot { continue }
+        let before = value(s, k.key)
+        if k.unit == "bool" {
+            assign(mut s, k.key, 1 - before)
+            return true
+        }
+        let step = if big { k.step * 5 } else { k.step }
+        let after = (if down { before - step } else { before + step }).max(k.low).min(k.high)
+        assign(mut s, k.key, after)
+        return after != before
+    }
+    return false
+}
+
+/// Whether the setting in this slot needs a plugin that isn't there.
+pub fn missing(room: Room, page: i32, slot: i32) -> bool {
+    return (page == WORLD and slot == STORE and not room.section_store) or (page == WORLD and slot == FAR_LAND and not room.lss) or (page == TAUNT and slot >= 27 and slot < NAV and not room.voice)
+}
+
+fn knob_icon(k: Knob, now: i32) -> Icon {
+    if k.unit == "bool" {
+        var lore: List<String> = ["Click to switch"]
+        if k.key == "dream_luck" { lore = ["The odds of Dream's 2020 speedruns:", "Piglins trade ender pearls 16% of the time, not 2%", "Runners get a rod from 69% of blazes, not 50%", "and a pearl from 69% of endermen, not 50%", "Pure luck, of course", "Click to switch"] }
+        if k.key == "section_store" { lore = ["Keeps the round's world in Section Store, not region files", "Changing this makes a new world", "It is too slow to pregenerate, so that is skipped", "Click to switch"] }
+        if k.key == "far_land" { lore = ["Players with Voxy see far from the first second", "Starts once the world is pregenerated", "You can start before it's done", "Click to switch"] }
+        if k.key == "voice_ghosts" { lore = ["So nobody gives away where a runner is", "Spectators still hear everyone near them", "Click to switch"] }
+        if k.key == "voice_hunters" or k.key == "voice_runners" { lore = ["The other side only hears them near by", "A whisper stays near by too", "Click to switch"] }
+        if k.key == "pregen" { lore = ["Generates all land inside the borders before the round", "You can start before it's done", "Click to switch"] }
+        return Icon { item: String(k.item), name: "{k.label}: {if now != 0 { "on" } else { "off" }}", color: if now != 0 { "green" } else { "red" }, lore: lore, glint: now != 0 }
+    }
+    let shown = if now == 0 and k.low == 0 { String("off") } else if k.unit == "s" { clock(i64(now)) } else if k.unit.is_empty() { "{now}" } else { "{now} {k.unit}" }
+    let by = if k.unit == "s" { clock(i64(k.step)) } else { "{k.step}" }
+    return Icon { item: String(k.item), name: "{k.label}: {shown}", color: "yellow", lore: ["Left click: +{by}", "Right click: -{by}", "With shift: five times as much"] }
+}
+
+fn cell(slot: i32, icon: own Icon) -> Cell {
+    return Cell { slot: slot, icon: icon }
+}
+
+pub fn pref_name(pref: i32) -> String {
+    return match pref {
+        PREF_RUNNER => String("wants to run"),
+        PREF_HUNTER => String("wants to hunt"),
+        PREF_SPECTATOR => String("wants to watch"),
+        _ => String("no preference"),
+    }
+}
+
+/// The world search in one line, for menus and the action bar.
+pub fn world_line(room: Room) -> String {
+    return match room.phase {
+        "searching" => if room.detail.is_empty() { "Looking for a world, seed {room.attempt}" } else { "Looking for a world, seed {room.attempt} ({room.detail})" },
+        "failed" => "No world found: {room.detail}",
+        "ready" => if room.pregen < 0 { String("The world is ready") } else if room.pregen < 100 { "The world is ready, {room.pregen}% pregenerated" } else if room.far_land >= 0 and room.far_land < 100 { "The world is ready, distant land {room.far_land}%" } else { String("The world is ready and pregenerated") },
+        "starting" => String("The round is starting"),
+        "running" => String("A round is being played"),
+        "ending" => String("The round is ending"),
+        _ => String("Waiting for the launcher"),
+    }
+}
+
+pub fn ready_count(room: Room) -> (i32, i32) {
+    var ready = 0
+    var all = 0
+    for m in room.members {
+        if m.pref == PREF_SPECTATOR and not m.chosen { continue }
+        all += 1
+        if m.ready { ready += 1 }
+    }
+    return (ready, all)
+}
+
+fn member_icon(m: Member) -> Icon {
+    let item = if m.chosen { "minecraft:diamond_boots" } else if m.pref == PREF_SPECTATOR { "minecraft:ender_eye" } else { "minecraft:compass" }
+    let role = if m.chosen { "Runner" } else if m.pref == PREF_SPECTATOR { "Spectator" } else { "Hunter" }
+    return Icon {
+        item: String(item), name: "{m.name}: {role}", color: if m.ready { "green" } else { "red" }, glint: m.chosen,
+        lore: [if m.ready { String("Ready") } else { String("Not ready") }, "Preference: {pref_name(m.pref)}", if m.chosen { String("Click to make a hunter") } else { String("Click to make a runner") }],
+    }
+}
+
+pub fn title(page: i32) -> String {
+    return match page {
+        PLAYERS => String("Manhunt: players"),
+        RULES => String("Manhunt: rules"),
+        WORLD => String("Manhunt: world"),
+        STRUCTURES => String("Manhunt: structures"),
+        EVENTS => String("Manhunt: events"),
+        ROUND => String("Manhunt: round"),
+        TAUNT => String("Manhunt: taunts"),
+        PRESETS => String("Manhunt: presets"),
+        ROLE => String("What do you want to be?"),
+        _ => String("The next round"),
+    }
+}
+
+/// How many slots the page has.
+pub fn size(page: i32) -> i32 { return if page >= ROLE { 27 } else { 54 } }
+
+/// The preference a slot of the role menu stands for.
+pub fn pref_at(slot: i32) -> i32? {
+    return match slot {
+        10 => some(PREF_RUNNER),
+        12 => some(PREF_HUNTER),
+        14 => some(PREF_ANY),
+        16 => some(PREF_SPECTATOR),
+        _ => none,
+    }
+}
+
+fn summary(s: Settings) -> List<String> {
+    var needed = List<String>()
+    let known = structures()
+    for n in s.needs {
+        if not n.on { continue }
+        if let i = known.position(|k| k.id == n.id) { needed.push(known[i].label.copy()) }
+    }
+    var out: List<String> = [
+        "Lives per runner: {s.lives}",
+        "Head start: {clock(i64(s.headstart))}",
+        if s.time_limit > 0 { "Time limit: {s.time_limit} min" } else { String("No time limit") },
+        "World: {s.border} x {s.border} blocks",
+        if needed.is_empty() { String("No structures required") } else { "Nearby: {needed.join(", ")}" },
+    ]
+    if s.dream_luck { out.push("Dream Luck is on") }
+    if s.hunter_pvp { out.push("Hunters can hurt each other") }
+    return out
+}
+
+/// Everything on a page. `me` is the viewer's own entry, where there is one.
+pub fn cells(page: i32, room: Room, s: Settings, saved: List<Preset>, me: Member?) -> List<Cell> {
+    var out = List<Cell>()
+    if page == ROLE {
+        let mine = if let m = me { m.pref } else { PREF_ANY }
+        for (slot, item, name) in [(10, "minecraft:diamond_boots", "Runner"), (12, "minecraft:compass", "Hunter"), (14, "minecraft:paper", "No preference"), (16, "minecraft:ender_eye", "Spectator")] {
+            let on = pref_at(slot) == some(mine)
+            out.push(cell(slot, Icon { item: String(item), name: String(name), color: if on { "green" } else { "white" }, glint: on, lore: [if on { String("Your choice") } else { String("Click to choose") }, String("The admin picks the runners")] }))
+        }
+        return out
+    }
+    if page == INFO {
+        let (ready, all) = ready_count(room)
+        out.push(cell(11, Icon { item: String("minecraft:filled_map"), name: world_line(room), color: "yellow" }))
+        out.push(cell(13, Icon { item: String("minecraft:writable_book"), name: String("Rules"), color: "gold", lore: summary(s) }))
+        var names = List<String>()
+        for m in room.members { names.push("{m.name}{if m.chosen { " (runner)" } else { "" }}{if m.ready { ", ready" } else { "" }}") }
+        out.push(cell(15, Icon { item: String("minecraft:player_head"), name: "{ready} of {all} ready", color: "green", lore: names }))
+        return out
+    }
+    for (i, (item, name)) in [("minecraft:player_head", "Players"), ("minecraft:writable_book", "Rules"), ("minecraft:grass_block", "World"), ("minecraft:bell", "Structures"), ("minecraft:firework_rocket", "Events"), ("minecraft:lime_concrete", "Round"), ("minecraft:goat_horn", "Taunts and voice"), ("minecraft:bookshelf", "Presets")].enumerate() {
+        let here = i32.wrap(i) == page
+        out.push(cell(NAV + i32.wrap(i), Icon { item: String(item), name: String(name), color: if here { "gold" } else { "white" }, glint: here }))
+    }
+    out.push(cell(CLOSE, Icon { item: String("minecraft:barrier"), name: String("Close"), color: "red" }))
+    for k in knobs() {
+        if k.page == page and not missing(room, page, k.slot) { out.push(cell(k.slot, knob_icon(k, value(s, k.key)))) }
+    }
+    if page == PLAYERS {
+        for (i, m) in room.members.enumerate() {
+            if i >= SHOWN_PLAYERS { break }
+            out.push(cell(i32.wrap(i), member_icon(m)))
+        }
+        out.push(cell(RANDOM, Icon { item: String("minecraft:ender_pearl"), name: String("Pick one runner at random"), color: "aqua", lore: ["Players who want to run go first"] }))
+    }
+    if page == STRUCTURES {
+        for (i, kind) in structures().enumerate() {
+            let n = s.needs.position(|n| n.id == kind.id) else continue
+            let need = s.needs[n].copy()
+            let at = structure_slot(i32.wrap(i))
+            var lore: List<String> = [String("Click to switch")]
+            if kind.required and not need.on { lore.push(String("Without it a round may be unwinnable")) }
+            out.push(cell(at, Icon { item: kind.icon.copy(), name: "{kind.label}: {if need.on { "required" } else { "not required" }}", color: if need.on { "green" } else { "red" }, glint: need.on, lore: lore }))
+            out.push(cell(at + 9, Icon { item: String("minecraft:spyglass"), name: "Within {need.reach} blocks of the start", color: "yellow", lore: ["Left click: +250", "Right click: -250", "With shift: 1000"] }))
+        }
+    }
+    if page == PRESETS {
+        let now = s.to_json_text()
+        for (i, p) in saved.enumerate() {
+            if i >= presets.MOST { break }
+            var lore: List<String> = [String("These settings can't be read any more")]
+            var same = false
+            if let kept = presets.read(p) {
+                same = kept.to_json_text() == now
+                lore = summary(kept)
+                lore.push(if kept.event_every > 0 { "Events every {clock(i64(kept.event_every))}" } else { String("No events") })
+                lore.push(if same { String("These are the settings now") } else { String("Click to load") })
+            }
+            lore.push(String("Shift + left click: replace with the settings now"))
+            lore.push(String("Shift + right click: delete"))
+            out.push(cell(i32.wrap(i), Icon { item: String("minecraft:enchanted_book"), name: p.name.copy(), color: if same { "green" } else { "yellow" }, lore: lore }))
+        }
+        out.push(cell(DEFAULTS, Icon { item: String("minecraft:book"), name: String("Load the default settings"), color: "aqua", lore: summary(Settings.fresh()) }))
+        out.push(cell(SAVE, Icon { item: String("minecraft:writable_book"), name: String("Save the settings now"), color: "green", lore: ["As \"{presets.free_name(saved)}\"", "Your own name: /manhunt save <name>"] }))
+    }
+    if page == ROUND {
+        let (ready, all) = ready_count(room)
+        let runners = room.members.filter(|m| m.chosen).len()
+        out.push(cell(4, Icon { item: String("minecraft:filled_map"), name: world_line(room), color: "yellow", lore: ["{ready} of {all} ready", "{runners} runners picked"] }))
+        out.push(cell(START, Icon { item: String("minecraft:lime_concrete"), name: String("Start the round"), color: "green" }))
+        out.push(cell(STOP, Icon { item: String("minecraft:red_concrete"), name: String("Stop the round"), color: "red" }))
+        out.push(cell(RESEED, Icon { item: String("minecraft:wheat_seeds"), name: String("Find another world"), color: "aqua" }))
+    }
+    return out
+}

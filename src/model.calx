@@ -1,0 +1,160 @@
+/// What the lobby, the launcher and the round server tell each other, as JSON files.
+module src.model
+
+import std.json.{json}
+
+/// A structure the seed check can ask for.
+pub struct Structure {
+    pub id: String
+    pub label: String
+    pub dimension: String
+    pub icon: String
+    pub required: bool
+    pub reach: i32
+}
+
+pub fn structures() -> List<Structure> {
+    let over = String("minecraft:overworld")
+    let nether = String("minecraft:the_nether")
+    return [
+        Structure { id: "#minecraft:village", label: "Village", dimension: over.copy(), icon: "minecraft:bell", required: true, reach: 1500 },
+        Structure { id: "minecraft:stronghold", label: "Stronghold", dimension: over.copy(), icon: "minecraft:ender_eye", required: true, reach: 2500 },
+        Structure { id: "minecraft:fortress", label: "Nether fortress", dimension: nether.copy(), icon: "minecraft:blaze_rod", required: true, reach: 750 },
+        Structure { id: "minecraft:bastion_remnant", label: "Bastion", dimension: nether.copy(), icon: "minecraft:gilded_blackstone", required: true, reach: 750 },
+        Structure { id: "#minecraft:ruined_portal", label: "Ruined portal", dimension: over.copy(), icon: "minecraft:crying_obsidian", required: false, reach: 1000 },
+        Structure { id: "#minecraft:shipwreck", label: "Shipwreck", dimension: over.copy(), icon: "minecraft:oak_boat", required: false, reach: 2000 },
+        Structure { id: "minecraft:desert_pyramid", label: "Desert temple", dimension: over.copy(), icon: "minecraft:chiseled_sandstone", required: false, reach: 2500 },
+        Structure { id: "minecraft:jungle_pyramid", label: "Jungle temple", dimension: over.copy(), icon: "minecraft:mossy_cobblestone", required: false, reach: 2500 },
+        Structure { id: "minecraft:pillager_outpost", label: "Pillager outpost", dimension: over.copy(), icon: "minecraft:crossbow", required: false, reach: 2500 },
+        Structure { id: "minecraft:monument", label: "Ocean monument", dimension: over.copy(), icon: "minecraft:prismarine", required: false, reach: 2500 },
+        Structure { id: "minecraft:mansion", label: "Woodland mansion", dimension: over.copy(), icon: "minecraft:totem_of_undying", required: false, reach: 2500 },
+        Structure { id: "minecraft:trial_chambers", label: "Trial chambers", dimension: over.copy(), icon: "minecraft:trial_key", required: false, reach: 2000 },
+    ]
+}
+
+/// One structure's setting: whether a seed needs it, and how far from 0,0 it may be.
+@json
+pub struct Need {
+    pub id: String
+    pub on: bool
+    pub reach: i32
+}
+
+@json
+pub struct Settings {
+    pub lives: i32 = 3
+    pub headstart: i32 = 60
+    /// Minutes, or 0 for no limit.
+    pub time_limit: i32 = 0
+    pub runner_becomes_hunter: bool = true
+    pub late_join_hunts: bool = true
+    /// Whether hunters can hurt each other. Runners never can.
+    pub hunter_pvp: bool = false
+    pub border: i32 = 5000
+    pub nether_border: i32 = 1500
+    pub attempts: i32 = 100
+    pub supply_drop: bool = true
+    pub speed_boost: bool = true
+    pub compass_jam: bool = true
+    pub reveal: bool = true
+    /// Seconds between random events, or 0 for none.
+    pub event_every: i32 = 300
+    pub taunt: bool = true
+    /// Whether hunters may taunt too.
+    pub taunt_hunters: bool = true
+    /// Seconds a taunt carries, and seconds until the next one.
+    pub taunt_length: i32 = 10
+    pub taunt_wait: i32 = 60
+    /// With voice chat: whether the living can't hear spectators, whether each side hears its own
+    /// everywhere, and how many blocks a voice carries.
+    pub voice_ghosts: bool = true
+    pub voice_hunters: bool = true
+    pub voice_runners: bool = true
+    pub voice_distance: i32 = 32
+    /// Better odds for ender pearls and blaze rods, see `src/luck.calx`.
+    pub dream_luck: bool = false
+    /// Whether the world is generated up to its borders while everyone is in the lobby.
+    pub pregen: bool = true
+    /// Whether LSS then stores that land as distant terrain, for players with Voxy.
+    pub far_land: bool = true
+    /// Whether the round's world is kept by the Section Store plugin, where that is installed.
+    pub section_store: bool = false
+    pub needs: List<Need> = []
+}
+
+pub fn default_needs() -> List<Need> {
+    var out = List<Need>()
+    for s in structures() { out.push(Need { id: s.id.copy(), on: s.required, reach: s.reach }) }
+    return out
+}
+
+impl Settings {
+    /// The defaults, with every structure listed.
+    pub fn fresh() -> Settings {
+        var s = Settings()
+        s.needs = default_needs()
+        return s
+    }
+
+    /// The parts a finished seed check depends on. A change to them needs a new check.
+    pub fn world_key(self) -> String {
+        var key = "{self.border}/{self.nether_border}"
+        if self.section_store { key.push_str("/section_store") }
+        for n in self.needs { if n.on { key.push_str("/{n.id}={n.reach}") } }
+        return key
+    }
+
+    pub fn reach_of(self, dimension: String) -> i32 {
+        let wide = if dimension == "minecraft:the_nether" { self.nether_border } else { self.border }
+        return wide / 2 - 64
+    }
+}
+
+/// The lobby's wishes. `serial` goes up with each press, so the launcher acts on it once.
+@json
+pub struct Request {
+    pub serial: i64 = 0
+    /// `none`, `start`, `stop` or `reseed`.
+    pub action: String = "none"
+    pub settings: Settings = Settings()
+    pub runners: List<String> = []
+    pub spectators: List<String> = []
+}
+
+/// What the launcher is doing. `phase` is `searching`, `failed`, `ready`, `starting`, `running`
+/// or `ending`. `world` is the `world_key` the ready world was checked against.
+@json
+pub struct Status {
+    pub phase: String = "offline"
+    pub round: String = ""
+    pub attempt: i32 = 0
+    pub world: String = ""
+    pub detail: String = ""
+    /// How much of a ready world is generated, in percent, or -1 when it isn't being.
+    pub pregen: i32 = -1
+    /// The same for the distant terrain LSS stores, and whether the round server has LSS.
+    pub far_land: i32 = -1
+    pub lss: bool = false
+    /// Whether the round server has the Section Store plugin.
+    pub section_store: bool = false
+    /// Whether the round server has the voice chat plugin.
+    pub voice: bool = false
+}
+
+/// What the round server must do. `phase` is `idle`, `play`, `stop` or `leave`.
+@json
+pub struct Round {
+    pub id: String = ""
+    pub phase: String = "idle"
+    pub settings: Settings = Settings()
+    pub runners: List<String> = []
+    pub spectators: List<String> = []
+}
+
+/// The round server's answers, in `ready.json`, `finished.json` and `empty.json`.
+@json
+pub struct Answer {
+    pub round: String = ""
+    pub ok: bool = false
+    pub detail: String = ""
+}

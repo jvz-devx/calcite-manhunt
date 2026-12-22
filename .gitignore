@@ -1,0 +1,8 @@
+.deps/
+.work/
+dist/
+run/
+*.so
+*.calcite
+launcher.toml
+__pycache__/
