@@ -198,9 +198,10 @@ fn enter(play: mut Play, phase: str) {
 
 pub fn pulse(ctx: GlobalCtx) ! AbiError {
     let now = try ctx.server_tick()
-    let second = now / 10 % 2 == 0
-    if second { _ = try kit.file(ctx, FileOp.Read, String("round.json"), [], RoundRead.callback()) }
     var play = try Play.of(ctx)
+    // The server's ticks stand still while the round is paused, so there every half second counts.
+    let second = play.paused or now / 10 % 2 == 0
+    if second { _ = try kit.file(ctx, FileOp.Read, String("round.json"), [], RoundRead.callback()) }
     if play.id.is_empty() { return }
     let s = play.settings()
     let online = try ctx.server_players()
@@ -284,8 +285,46 @@ fn track(ctx: GlobalCtx, play: Play, s: Settings, online: List<PlayerInfo>, seco
             try ctx.virtual_update(VirtualObject { raw: trail.bar }, bar)
             try ctx.virtual_update(VirtualObject { raw: trail.board }, board)
         }
+        try tag_names(ctx, play, mut trail)
     }
     try trail.put(ctx)
+}
+
+// Everyone's name says what they are, in green for a friend and red for an enemy. That depends on
+// who looks, so each role has teams of its own that only it sees.
+fn tag_names(ctx: GlobalCtx, play: Play, trail: mut Trail) ! AbiError {
+    var now = String()
+    for f in play.fighters { now.push_str("{f.name}/{f.role} ") }
+    if now == trail.tagged and not trail.tags.is_empty() { return }
+    let fresh = trail.tags.is_empty()
+    for viewer in [HUNTER, RUNNER, SPECTATOR] {
+        for role in [HUNTER, RUNNER] {
+            let spec = tag_spec(play, viewer, role)
+            if fresh {
+                trail.tags.push((try ctx.virtual_create(VIRTUAL_KIND_SCOREBOARD, spec)).raw)
+            } else {
+                try ctx.virtual_update(VirtualObject { raw: trail.tags[usize.wrap(viewer * 2 + role)] }, spec)
+            }
+        }
+    }
+    trail.tagged = now
+}
+
+fn tag_spec(play: Play, viewer: i32, role: i32) -> List<u8> {
+    // A spectator has no enemies. Teams take a color's number, text its name.
+    let (number, color) = if viewer == SPECTATOR { (15, "white") } else if viewer == role { (10, "green") } else { (12, "red") }
+    let word = if role == RUNNER { String("Runner") } else { String("Hunter") }
+    var members = List<Tag>()
+    for f in play.fighters {
+        if f.role == role and not f.name.is_empty() and members.len() < 64 { members.push(Tag.String(f.name.copy())) }
+    }
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("mode"), Tag.String(String("team")))
+    m.insert(String("title"), text(word.copy(), color))
+    m.insert(String("prefix"), text("{word} ", color))
+    m.insert(String("color"), Tag.Int(number))
+    m.insert(String("members"), Tag.List(members))
+    return to_bytes(Tag.Compound(m))
 }
 
 fn bar_spec(play: Play, s: Settings) -> List<u8> {
@@ -467,6 +506,11 @@ fn bring_up(ctx: RegionCtx, p: Player) ! AbiError {
     if trail.bar != 0 {
         try ctx.virtual_show(VirtualObject { raw: trail.bar }, p)
         try ctx.virtual_show(VirtualObject { raw: trail.board }, p)
+        for i in 0..trail.tags.len() {
+            let mine = i32.wrap(i) / 2 == me.role
+            let tag = VirtualObject { raw: trail.tags[i] }
+            if mine { try ctx.virtual_show(tag, p) } else if needle.team != me.role { try ctx.virtual_hide(tag, p) }
+        }
     }
     if play.phase == "leave" {
         let now = try ctx.server_tick()

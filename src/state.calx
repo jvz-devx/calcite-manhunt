@@ -176,6 +176,10 @@ pub struct Trail {
     pub traces: List<Trace> = []
     pub bar: u64 = 0
     pub board: u64 = 0
+    /// The name tags: for each role that looks, the hunters' and then the runners'.
+    pub tags: List<u64> = []
+    /// Who the tags name now, so they're only sent when that changes.
+    pub tagged: String = ""
 }
 
 /// How far a player has come in the round. Only their region writes it.

@@ -17,6 +17,7 @@ Players join with a normal client.
 - Dream Luck, off by default, gives the drop rates [counted in Dream's 2020 speedruns](https://en.wikipedia.org/wiki/Dream_(YouTuber)#Speedrun_cheating_scandal):
   ender pearls from 16% of piglin trades instead of 2%, and a rod from 69% of the blazes a runner kills instead
   of 50%. Runners also get a pearl from 69% of endermen, though that one wasn't part of Dream's numbers.
+- Everyone's name says Runner or Hunter, in green for your own side and red for the other.
 - An admin can pause a round and let it go on. Nobody can move or be hurt meanwhile, and every clock stands still.
 - Click the horn to taunt. With the Simple Voice Chat plugin, everyone hears you for a few seconds.
 - With that plugin, hunters and runners each hear their own side everywhere, a voice carries 32 blocks to the

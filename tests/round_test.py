@@ -128,6 +128,8 @@ def start_round(runa, hugo, lives, events=False, off=(), lava=False, luck=False,
     check("the platform is gone", "conditional.pass" in gone, gone)
     teams = ask(runa, "team list hunters") + ask(runa, "team list runners")
     check("both are on their team", teams.index("Hugo") < teams.index("Runa"), teams)
+    names = [runa.sees("Runa"), runa.sees("Hugo"), hugo.sees("Runa"), hugo.sees("Hugo")]
+    check("friends are green and enemies red", names == ["green Runner", "red Hunter", "red Runner", "green Hunter"], names)
     border = ask(runa, "worldborder get")
     check("the border is 5000 wide", "5000" in border or "5,000" in border, border)
 
@@ -287,6 +289,7 @@ if "lives" in wanted:
     check("after a crash the lobby sends them back in", wait(lambda: runa.port == hugo.port == lobby + 1 and runa.loaded and hugo.loaded, 40), (runa.port, hugo.port))
     time.sleep(2)
     check("they are still on the ground", runa.pos[1] < 245 and hugo.pos[1] < 245, (runa.pos, hugo.pos))
+    check("the names have their colors again", runa.sees("Hugo") == "red Hunter" and hugo.sees("Runa") == "red Runner", (runa.sees("Hugo"), hugo.sees("Runa")))
     check("the board still has the runner", any("Runa: 1 life" in b for b in runa.board), runa.board[-4:])
     since = time.time()
     runa.command("kill @s")
@@ -314,6 +317,40 @@ if "events" in wanted:
     check("an admin can stop the round", wait(lambda: hugo.heard("chat", "was stopped", since), 5), hugo.events[-3:])
     runa.command("kill Hugo")
     check("the hunter is dead when the round ends", wait(lambda: hugo.heard("died", "", since), 3), hugo.events[-3:])
+    back(runa, hugo)
+
+if "switch" in wanted:
+    # Two runners and no hunter, till one of them dies.
+    check("there is a world", wait(lambda: "The world is ready" in runa.bar, 60), runa.bar)
+    runa.use(8)
+    time.sleep(1)
+    runa.click(46)
+    runa.click(12, 1, True)
+    runa.click(12)
+    for _ in range(4):
+        runa.click(10, 1, True)
+    runa.click(47)
+    runa.click(31)
+    runa.click(45)
+    runa.click(0)
+    runa.click(1)
+    check("both are runners", wait(lambda: "Runa: Runner" in menu_text(runa) and "Hugo: Runner" in menu_text(runa), 3), menu_text(runa)[:300])
+    runa.click(50)
+    runa.click(20)
+    runa.click(20)
+    check("both go to the round server", wait(lambda: runa.port == hugo.port == lobby + 1 and runa.loaded and hugo.loaded, 40), (runa.port, hugo.port, runa.events[-3:]))
+    check("both go down", wait(lambda: 0 < runa.pos[1] < 245 and 0 < hugo.pos[1] < 245, 30), (runa.pos, hugo.pos))
+    time.sleep(3)
+    names = [runa.sees("Runa"), runa.sees("Hugo"), hugo.sees("Runa"), hugo.sees("Hugo")]
+    check("two runners see each other in green", names == ["green Runner"] * 4, names)
+    since = time.time()
+    runa.command("kill @s")
+    check("who is out joins the hunters", wait(lambda: hugo.heard("chat", "joins the hunters", since), 5), hugo.events[-5:])
+    runa.respawn()
+    time.sleep(3)
+    names = [runa.sees("Runa"), runa.sees("Hugo"), hugo.sees("Runa"), hugo.sees("Hugo")]
+    check("and the two are enemies now", names == ["green Hunter", "red Runner", "red Hunter", "green Runner"], names)
+    runa.command("manhunt stop")
     back(runa, hugo)
 
 if "pvp" in wanted:

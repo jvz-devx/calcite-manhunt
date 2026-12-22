@@ -110,6 +110,7 @@ class Bot:
         self.pos = (0.0, 0.0, 0.0)
         self.window, self.stamp, self.title, self.menu = 0, 0, "", {}
         self.hotbar, self.bar, self.boss, self.board, self.mode, self.sequence = {}, "", "", [], None, 0
+        self.looks, self.teams = {}, {}
         self.dimension = None
         self.around, self.health = {}, 20.0
         self.raw(varint(0) + varint(779) + text(host) + struct.pack(">H", port) + varint(intent))
@@ -147,6 +148,11 @@ class Bot:
             size = r.varint()
             body = zlib.decompress(body[r.at:]) if size else body[r.at:]
         return Reader(body)
+
+    def sees(self, who):
+        """The color and role in front of a name, as this player sees it."""
+        looks = self.looks.get(self.teams.get(who), "")
+        return " ".join(w for w in ("green", "red", "white", "Runner", "Hunter") if w in looks)
 
     def note(self, kind, what):
         self.events.append((time.time(), kind, what))
@@ -234,6 +240,19 @@ class Bot:
             r.take(16)
             if r.varint() in (0, 3):
                 self.boss = " ".join(words(r.data[r.at:]))
+        elif name == "set_player_team":
+            team, method = r.text(), r.unpack("b")[0]
+            said = words(r.data[r.at:])
+            # 0 makes a team with its members, 2 changes its looks, 3 and 4 add and remove members.
+            if method in (0, 2):
+                self.looks[team] = " ".join(said)
+            if method in (3, 4):
+                said = [r.text() for _ in range(r.varint())]
+            for who in ("Runa", "Hugo"):
+                if method in (0, 3) and who in said:
+                    self.teams[who] = team
+                elif method in (1, 4) and self.teams.get(who) == team and (method == 1 or who in said):
+                    del self.teams[who]
         elif name == "set_score":
             self.board.append(" ".join(words(r.data)))
         elif name == "game_event":
