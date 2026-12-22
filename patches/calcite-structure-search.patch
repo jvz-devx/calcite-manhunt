@@ -1,15 +1,14 @@
 diff --git a/src/server/chunk_jobs.calx b/src/server/chunk_jobs.calx
-index efb7088..4017699 100644
+index b5a32d4..d7ff835 100644
 --- a/src/server/chunk_jobs.calx
 +++ b/src/server/chunk_jobs.calx
-@@ -8149,7 +8149,9 @@ impl GenOut {
-             s.to_io.send(Ask.Whole(ChunkPos { x: x, z: z }))
-             progressed = true
-         }
--        if s.to_tasks == none and s.made == none and sched.ready() > 0 {
-+        // A search for a structure waits on the ring searches, which `ready` doesn't count, so it
-+        // needs the workers a settled generator let go of too.
-+        if s.to_tasks == none and s.made == none and (sched.ready() > 0 or not s.locates.is_empty()) {
-             ensure_made(mut s)
-         }
-         if let t = s.to_tasks.take() {
+@@ -8116,6 +8116,9 @@ impl GenOut {
+         // The searches for the nearest structure go out once the rings are whole, their searches
+         // first till then, as vanilla's `getRingPositionsFor` waits for them (D599).
+         if not s.locates.is_empty() {
++            // A generator that settled let go of its workers, and with nothing else to make nothing
++            // below starts them again.
++            ensure_made(mut s)
+             if not sched.rings_whole() {
+                 sched.hurry_rings()
+             } else {
