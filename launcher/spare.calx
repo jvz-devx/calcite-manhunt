@@ -1,0 +1,117 @@
+/// The spare copy on the disk of a round's world that's kept in memory, for when the machine restarts in mid-round.
+///
+/// `make_spare` runs in a process of its own, so a disk that hangs stops nothing else. It puts what changed since
+/// the last copy in `next/`, and `whole` in there once all of it is on the disk. Only then does `settle` move it
+/// in place, so the copy is always all of one moment, wherever the machine stops.
+module launcher.spare
+
+import std.fs.{FsError, Kind, copy, copy_dir_all, exists, make_dir_all, metadata, open_read, remove_dir_all, rename, walk, write_text}
+
+// Calcite's rescue journal and the plugins' data, beside the world.
+const BESIDE: [str; 2] = ["rescue", "plugins-data"]
+
+fn time_of(path: String) -> String {
+    return match metadata(path) {
+        ok(m) => "{m.modified} {m.size}",
+        err(_) => String(),
+    }
+}
+
+// Copies a file the server may be writing. One that changes on every try, or is gone, isn't a reason to stop.
+fn take(from: String, to: String) ! FsError {
+    for _ in 0..20 {
+        let before = time_of(from)
+        if before.is_empty() { return }
+        if let err(e) = copy(from, to) {
+            if exists(from) { fail e }
+            return
+        }
+        if time_of(from) == before { break }
+    }
+    let file = try open_read(to)
+    try file.sync()
+    try file.close()
+}
+
+// Everything in `from` but what earlier recoveries left, which is only there to look at.
+fn take_all(from: String, to: String) ! FsError {
+    try make_dir_all(to)
+    if not exists(from) { return }
+    for e in try walk(from) {
+        let rest = "{e.path[from.len()..]}"
+        if rest.contains("/applied-") or rest.contains("/refused-") { continue }
+        if e.kind == Kind.Dir { try make_dir_all("{to}{rest}") } else { try take(e.path, "{to}{rest}") }
+    }
+}
+
+// What says whether the journal is still the one that was copied, and `level.dat` one it knows.
+fn names(from: String) -> String {
+    var out = time_of("{from}/world/level.dat")
+    for part in BESIDE {
+        if let ok(found) = walk("{from}/{part}") { for e in found { out.push_str("\n{e.path}") } }
+    }
+    return out
+}
+
+/// Brings the copy in `to` up to date with the world in `from`.
+pub fn make_spare(from: String, to: String) ! FsError {
+    try settle(to)
+    let next = "{to}/next"
+    // The journal goes first. At a start, the server puts each chunk back as the journal has it, so chunks that
+    // were saved after it can't get ahead of the players' things.
+    for _ in 0..5 {
+        let before = names(from)
+        if exists(next) { try remove_dir_all(next) }
+        try make_dir_all("{next}/world")
+        for part in BESIDE { try take_all("{from}/{part}", "{next}/{part}") }
+        try take("{from}/world/level.dat", "{next}/world/level.dat")
+        if names(from) == before { break }
+    }
+    let world = "{from}/world"
+    for e in try walk(world) {
+        let rest = "{e.path[world.len()..]}"
+        if e.kind == Kind.Dir {
+            try make_dir_all("{next}/world{rest}")
+        } else if rest != "/level.dat" and time_of(e.path) != time_of("{to}/world{rest}") {
+            try take(e.path, "{next}/world{rest}")
+        }
+    }
+    try write_text("{next}/whole", "")
+    let mark = try open_read("{next}/whole")
+    try mark.sync()
+    try mark.close()
+    try settle(to)
+}
+
+// Moves what's in `next/` in place if all of it is there, also where an earlier try at that was cut short.
+fn settle(at: String) ! FsError {
+    let next = "{at}/next"
+    if not exists(next) { return }
+    if exists("{next}/whole") {
+        for part in BESIDE {
+            if not exists("{next}/{part}") { continue }
+            if exists("{at}/{part}") { try remove_dir_all("{at}/{part}") }
+            try rename("{next}/{part}", "{at}/{part}")
+        }
+        let world = "{next}/world"
+        try make_dir_all("{at}/world")
+        for e in try walk(world) {
+            let to = "{at}/world{e.path[world.len()..]}"
+            if e.kind == Kind.Dir { try make_dir_all(to) } else { try rename(e.path, to) }
+        }
+    }
+    try remove_dir_all(next)
+}
+
+/// Puts the copy in `from` back in `to`, whose world is gone. Whether there was one.
+pub fn bring_back(from: String, to: String) -> bool ! FsError {
+    try settle(from)
+    if not exists("{from}/world/level.dat") { return false }
+    for name in ["rescue", "plugins-data", "world", "world.new"] { if exists("{to}/{name}") { try remove_dir_all("{to}/{name}") } }
+    try make_dir_all(to)
+    for part in BESIDE { if exists("{from}/{part}") { try copy_dir_all("{from}/{part}", "{to}/{part}") } }
+    // The world gets its name last, so a start that's cut short here is done again.
+    try copy_dir_all("{from}/world", "{to}/world.new")
+    try rename("{to}/world.new", "{to}/world")
+    return true
+}

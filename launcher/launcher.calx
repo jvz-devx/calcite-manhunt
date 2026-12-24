@@ -3,13 +3,15 @@
 ///     manhunt-launcher launcher.toml
 module launcher.launcher
 
+import launcher.spare.{bring_back, make_spare}
 import src.model.{Answer, Request, Round, Settings, Status, structures}
 import src.rules.{ends_locate, read_far_land, read_locate, read_pregen, refusal, round_leftovers}
 import std.env.{args}
 import std.fs.{append_text, copy, copy_dir_all, exists, is_dir, make_dir_all, read_text, remove_dir_all, remove_file, rename, write_text}
-import std.process.{Child, Command, Stdio, exit}
+import std.process.{Child, Command, Stdio, current_exe, exit}
 import std.random.{Random}
 import std.signal
+import std.time.{Instant}
 import std.toml
 
 const STORE: str = "section_store.calcite"
@@ -122,6 +124,9 @@ struct Launcher {
     config: Config
     lobby: Child
     game: Child? = none
+    // The process that copies the round's world, and when the last one began.
+    copier: Child? = none
+    copied: Instant? = none
     status: Status = Status()
     /// The round the round server holds, and what its world was checked against.
     round: Round = Round()
@@ -151,6 +156,11 @@ fn folder(c: Config, which: str) -> String {
 // The folder the round's world and its rescue journal are in.
 fn worlds(c: Config) -> String {
     return if c.world_dir.is_empty() { folder(c, "game") } else { c.world_dir.copy() }
+}
+
+// Where the copy goes of a round's world that's in `world_dir`.
+fn spare(c: Config) -> String {
+    return "{folder(c, "game")}/spare"
 }
 
 fn lay_out(c: Config, which: str, seed: String) {
@@ -302,10 +312,43 @@ impl Launcher {
         for child in [some(self.lobby), self.game] {
             if let c = child { _ = c.wait_timeout(60000) }
         }
+        if not self.config.world_dir.is_empty() and self.playing() {
+            // The machine may be about to restart.
+            if let c = self.copier { _ = c.wait_timeout(20000) }
+            if let err(e) = make_spare(self.config.world_dir.copy(), spare(self.config)) { say("the round's world couldn't be copied: {e}") }
+        }
         exit(0)
     }
 
-    fn clear_round(self) {
+    fn playing(self) -> bool {
+        return self.status.phase == "starting" or self.status.phase == "running"
+    }
+
+    // A world in memory is gone once the machine restarts, so in a round it's copied to the disk every minute.
+    fn tend_spare(mut self) {
+        if self.config.world_dir.is_empty() { return }
+        if let c = self.copier {
+            let end = c.wait_timeout(0) else return
+            if not end.success() { say("the round's world couldn't be copied: {end}") }
+            self.copier = none
+        }
+        let now = unsafe { Instant.now() }
+        if let last = self.copied { if now.secs_since(last) < 60.0 { return } }
+        self.copied = some(now)
+        match Command.new(current_exe()).args(["--spare", self.config.world_dir.copy(), spare(self.config)]).ends_with_this().spawn() {
+            ok(c) => self.copier = some(c),
+            err(e) => say("the round's world can't be copied: {e}"),
+        }
+    }
+
+    fn clear_round(mut self) {
+        if let c = self.copier {
+            c.kill()
+            _ = c.wait_timeout(60000)
+            self.copier = none
+        }
+        self.copied = none
+        clear(spare(self.config))
         for name in round_leftovers() {
             clear("{folder(self.config, "game")}/{name}")
             if not self.config.world_dir.is_empty() { clear("{self.config.world_dir}/{name}") }
@@ -546,8 +589,8 @@ impl Launcher {
         let action = if fresh { self.wish.action.copy() } else { String("none") }
         if fresh { self.handled = self.wish.serial }
         let phase = self.status.phase.copy()
-        let playing = phase == "starting" or phase == "running"
-        if playing {
+        if self.playing() {
+            self.tend_spare()
             if self.game == none or self.game!.ended() {
                 // It ended without saying the round is over, so the round goes on.
                 say("the round server ended in mid-round, starting it again")
@@ -617,6 +660,10 @@ impl Launcher {
 
 fn main() {
     let given = args()
+    if given.len() == 3 and given[0] == "--spare" {
+        if let err(e) = make_spare(given[1].copy(), given[2].copy()) { die("{e}") }
+        exit(0)
+    }
     if given.len() != 1 { die(String("usage: manhunt-launcher launcher.toml")) }
     let config = read_config(given[0])
     signal.handle()
@@ -634,8 +681,15 @@ fn main() {
     }
     var resumed = false
     if let text = get("{folder(l.config, "game")}/round.json") {
-        // A world in memory is gone once the machine restarts, and its round with it.
-        if not exists("{worlds(l.config)}/world/level.dat") {
+        let kept = "{worlds(l.config)}/world/level.dat"
+        // A world in memory is gone once the machine restarts, but there's a copy.
+        if not exists(kept) and not l.config.world_dir.is_empty() {
+            match bring_back(spare(l.config), l.config.world_dir.copy()) {
+                ok(there) => if there { say("the round's world was gone, so its copy is back in place") },
+                err(e) => say("the copy of the round's world can't be put back: {e}"),
+            }
+        }
+        if not exists(kept) {
             say("the round's world is gone, so its round is over")
             drop_file("{folder(l.config, "game")}/round.json")
         } else if let ok(round) = Round.from_json_text(text) {

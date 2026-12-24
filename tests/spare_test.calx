@@ -1,0 +1,102 @@
+module tests.spare_test
+
+import launcher.spare.{bring_back, make_spare}
+import std.fs.{exists, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write_text}
+import std.path.{parent_dir}
+
+fn put(path: String, text: str) {
+    make_dir_all(parent_dir(path)!)!
+    write_text(path, String(text))!
+}
+
+fn has(path: String) -> String {
+    return if exists(path) { read_text(path)! ?? String() } else { String("nothing") }
+}
+
+// A world in memory, as Calcite lays it out, and where its copy goes.
+fn world() -> (String, String, String) {
+    let dir = temp_dir()!
+    let live = "{dir}/live"
+    put("{live}/world/level.dat", "level 1")
+    put("{live}/world/region/r.0.0.mca", "land 1")
+    put("{live}/world/region/r.1.0.mca", "far land")
+    put("{live}/rescue/world/1.journal", "journal 1")
+    put("{live}/plugins-data/manhunt/global.dat", "lives 3")
+    let spare = "{dir}/spare"
+    return (dir, live, spare)
+}
+
+@test
+fn a_world_comes_back_as_it_was_copied() {
+    let (dir, live, spare) = world()
+    make_spare(live, spare)!
+    put("{live}/world/level.dat", "level 02")
+    put("{live}/world/region/r.0.0.mca", "land 02")
+    put("{live}/plugins-data/manhunt/global.dat", "lives 02")
+    // A journal that's gone may not come back with the next copy: it would undo what was saved since.
+    remove_file("{live}/rescue/world/1.journal")!
+    put("{live}/rescue/world/2.journal", "journal 2")
+    put("{live}/rescue/world/applied-then/replaced/r.0.0.mca", "old land")
+    make_spare(live, spare)!
+    assert(not exists("{spare}/next"))
+    remove_dir_all(live)!
+    assert(bring_back(spare, live)!)
+    assert(has("{live}/world/level.dat") == "level 02")
+    assert(has("{live}/world/region/r.0.0.mca") == "land 02")
+    assert(has("{live}/world/region/r.1.0.mca") == "far land")
+    assert(has("{live}/plugins-data/manhunt/global.dat") == "lives 02")
+    assert(has("{live}/rescue/world/2.journal") == "journal 2")
+    assert(not exists("{live}/rescue/world/1.journal"))
+    assert(not exists("{live}/rescue/world/applied-then"))
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_copy_cut_short_leaves_the_one_before() {
+    let (dir, live, spare) = world()
+    make_spare(live, spare)!
+    put("{spare}/next/world/level.dat", "level half")
+    remove_dir_all(live)!
+    assert(bring_back(spare, live)!)
+    assert(has("{live}/world/level.dat") == "level 1")
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_whole_copy_is_moved_in_place_after_all() {
+    let (dir, live, spare) = world()
+    make_spare(live, spare)!
+    // The machine stopped as the journal had been moved and the world hadn't.
+    put("{spare}/next/world/level.dat", "level 2")
+    put("{spare}/next/world/region/r.2.0.mca", "new land")
+    put("{spare}/next/plugins-data/manhunt/global.dat", "lives 2")
+    put("{spare}/next/whole", "")
+    remove_dir_all(live)!
+    assert(bring_back(spare, live)!)
+    assert(has("{live}/world/level.dat") == "level 2")
+    assert(has("{live}/world/region/r.2.0.mca") == "new land")
+    assert(has("{live}/world/region/r.0.0.mca") == "land 1")
+    assert(has("{live}/plugins-data/manhunt/global.dat") == "lives 2")
+    assert(has("{live}/rescue/world/1.journal") == "journal 1")
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_stopped_server_leaves_no_journal() {
+    let (dir, live, spare) = world()
+    make_spare(live, spare)!
+    remove_dir_all("{live}/rescue")!
+    make_spare(live, spare)!
+    remove_dir_all(live)!
+    assert(bring_back(spare, live)!)
+    assert(not exists("{live}/rescue/world/1.journal"))
+    remove_dir_all(dir)!
+}
+
+@test
+fn nothing_comes_back_from_nothing() {
+    let dir = temp_dir()!
+    assert(not bring_back("{dir}/spare", "{dir}/live")!)
+    assert(not exists("{dir}/live/world"))
+    remove_dir_all(dir)!
+}

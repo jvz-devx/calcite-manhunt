@@ -56,9 +56,10 @@ If the round server can't keep up once players spread out, lower `simulation_dis
 
 If the game stops for seconds at a time while the processor has little to do, the server is waiting for the
 disk, which is common on a VPS. Set `world_dir = "/dev/shm/manhunt"` in `launcher.toml` to keep the round's world
-and the server program in memory. A world takes 1 to 2 GB. The round survives a crash of the server, but not a
-restart of the machine: the launcher then looks for a new world. To update Calcite under a running round, put the
-new program in that folder too before you send `SIGUSR2`.
+and the server program in memory. A world takes 1 to 2 GB there, and as much on the disk: during a round, the
+launcher copies what changed to `game/spare/` every minute. If the machine restarts in mid-round, the launcher puts
+that copy back and the round goes on from at most about a minute earlier, so let the launcher start with the machine.
+To update Calcite under a running round, put the new program in `world_dir` too before you send `SIGUSR2`.
 
 Open both ports to your players. Stop with Ctrl+C or `SIGTERM`, which saves both servers. If a round was under
 way, it goes on at the next start.
@@ -112,10 +113,11 @@ Save the settings as a preset on the Presets page, or with a name of your own: `
 
 ```sh
 calx test tests/rules_test.calx
+calx test tests/spare_test.calx
 python3 tests/round_test.py .deps/calcite 25565
 ```
 
-The second plays rounds with two bots against a running launcher in offline mode, where `Runa` is an operator on
+The last plays rounds with two bots against a running launcher in offline mode, where `Runa` is an operator on
 both servers.
 
 ## License

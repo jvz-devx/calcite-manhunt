@@ -1,10 +1,11 @@
 """Plays whole rounds with two bots against a running launcher.
 
-    python3 tests/round_test.py CALCITE_SOURCE LOBBY_PORT [dragon] [lives] [events] [supply] [jam] [lava] [presets] [luck | noluck] [pregen] [early] [store]
+    python3 tests/round_test.py CALCITE_SOURCE LOBBY_PORT [dragon] [lives] [events] [supply] [jam] [lava] [presets] [luck | noluck] [pregen] [early] [store] [reboot]
 
-`Runa` must be an operator on both servers, which must be in offline mode.
+`Runa` must be an operator on both servers, which must be in offline mode. `lives`, `pause` and `reboot` stop what runs
+in the folder LANE, which must be the launcher's `root` with its `launcher.toml` in it. `reboot` needs a `world_dir`.
 """
-import os, re, sys, time
+import atexit, os, re, shutil, signal, subprocess, sys, time
 from bot import Bot, packet_ids, varint, words
 
 ids = packet_ids(sys.argv[1] + "/src/protocol/ids.calx")
@@ -188,6 +189,34 @@ def crash(runa, hugo):
     return runa, hugo
 
 
+def reboot(runa, hugo):
+    """The machine stops without a word and starts again: nothing runs any more and what was in memory is gone."""
+    lane = os.environ["LANE"]
+    ours = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            line = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")[:-1]
+            if os.readlink(f"/proc/{pid}/cwd").startswith(lane + "/") or line[1:] == [f"{lane}/launcher.toml".encode()]:
+                ours[int(pid)] = line
+        except OSError:
+            pass
+    launcher = next(line for line in ours.values() if line[1:] == [f"{lane}/launcher.toml".encode()])
+    for pid in ours:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    time.sleep(1)
+    memory = re.search(r'^world_dir = "(.+)"', open(f"{lane}/launcher.toml").read(), re.M)[1]
+    shutil.rmtree(memory)
+    runa.leave()
+    hugo.leave()
+    again = subprocess.Popen(launcher, stdout=open(f"{lane}/launcher.log", "a"), stderr=subprocess.STDOUT)
+    atexit.register(lambda: (again.send_signal(signal.SIGTERM), again.wait()))
+    time.sleep(10)
+    return Bot("Runa", lobby, ids), Bot("Hugo", lobby, ids)
+
+
 def back(runa, hugo, port=None):
     check("both go back to the lobby", wait(lambda: runa.port == hugo.port == lobby and runa.loaded and hugo.loaded, 45), (runa.port, hugo.port))
     time.sleep(12)
@@ -300,6 +329,31 @@ if "lives" in wanted:
     check("the hunter wins", wait(lambda: hugo.heard("title", "You win!", since), 5), hugo.events[-5:])
     runa.respawn()
     back(runa, hugo)
+
+if "reboot" in wanted:
+    spare = os.environ["LANE"] + "/game/spare"
+    start_round(runa, hugo, 3)
+    runa.command("kill @s")
+    time.sleep(1)
+    runa.respawn()
+    time.sleep(2)
+    runa.command("give Hugo minecraft:diamond 7")
+    x, z = int(hugo.pos[0] // 1), int(hugo.pos[2] // 1)
+    runa.command(f"execute in minecraft:overworld run setblock {x} 200 {z} minecraft:gold_block")
+    built = time.time()
+    check("the world is copied to the disk", wait(lambda: os.path.exists(spare + "/rescue") and not os.path.exists(spare + "/next") and os.stat(spare + "/rescue").st_ctime > built + 2, 90))
+    runa, hugo = reboot(runa, hugo)
+    check("after a restart of the machine the lobby sends them back in", wait(lambda: runa.port == hugo.port == lobby + 1 and runa.loaded and hugo.loaded, 60), (runa.port, hugo.port))
+    time.sleep(2)
+    check("they are still on the ground", runa.pos[1] < 245 and hugo.pos[1] < 245, (runa.pos, hugo.pos))
+    check("what they built is there", "conditional.pass" in ask(runa, f"execute in minecraft:overworld if block {x} 200 {z} minecraft:gold_block"))
+    check("so is what they had", "conditional.pass" in ask(runa, "execute if items entity Hugo hotbar.* minecraft:diamond[count=7]"))
+    check("the board still has the lives that are left", any("Runa: 2 lives" in b for b in runa.board), runa.board[-4:])
+    since = time.time()
+    runa.command("manhunt stop")
+    check("an admin can stop the round", wait(lambda: hugo.heard("chat", "was stopped", since), 5), hugo.events[-3:])
+    back(runa, hugo)
+    check("the copy goes with the round", not os.path.exists(spare))
 
 if "events" in wanted:
     start_round(runa, hugo, 3, True)

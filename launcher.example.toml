@@ -20,8 +20,8 @@ game_port = 25566
 # seed = 1234
 
 # Keeps the round's world and the server program in memory, so a slow disk can't stop the game. A world takes 1 to
-# 2 GB, and a round is lost when the machine restarts. Give it a folder of its own: the launcher clears `world/` in
-# it after each round.
+# 2 GB. During a round it's copied to the disk every minute, for when the machine restarts. Give it a folder of its
+# own: the launcher clears `world/` in it after each round.
 # world_dir = "/dev/shm/manhunt"
 
 # Other plugins for both servers.
