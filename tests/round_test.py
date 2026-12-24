@@ -43,7 +43,8 @@ def menu_text(bot):
 def dry_feet(bot):
     x, y, z = (int(v // 1) for v in bot.pos)
     around = [ask(runa, f"execute in minecraft:overworld if block {x} {y + up} {z} {what}") for up in (-1, 0) for what in ("minecraft:lava", "minecraft:water")]
-    alive = not any(k == "died" for _, k, _ in bot.events)
+    # A death in the scenario before this one doesn't count.
+    alive = not any(k == "died" and t > time.time() - 20 for t, k, _ in bot.events)
     check(f"{bot.name} lands below the platform", y < 248, bot.pos)
     check(f"{bot.name} lands dry and alive", alive and not any("conditional.pass" in a for a in around), (bot.pos, around))
 
@@ -81,7 +82,9 @@ def start_round(runa, hugo, lives, events=False, off=(), lava=False, luck=False,
     if pregen is None:
         # Keeps the other scenarios light.
         runa.click(47)
-        runa.click(31)
+        # It stays off once an earlier scenario did this.
+        if "Pregenerate the world: off" not in menu_text(runa):
+            runa.click(31)
         check("pregenerating can be switched off", "Pregenerate the world: off" in menu_text(runa), menu_text(runa)[-300:])
     if events:
         runa.click(49)
