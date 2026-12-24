@@ -19,6 +19,11 @@ game_port = 25566
 # The first seed to try. Later rounds are random again.
 # seed = 1234
 
+# Keeps the round's world and the server program in memory, so a slow disk can't stop the game. A world takes 1 to
+# 2 GB, and a round is lost when the machine restarts. Give it a folder of its own: the launcher clears `world/` in
+# it after each round.
+# world_dir = "/dev/shm/manhunt"
+
 # Other plugins for both servers.
 # plugins = ["/srv/manhunt/voicechat.calcite", "/srv/manhunt/lss.calcite"]
 # More to clear between rounds, inside game/. LSS keeps its map of the old world here.

@@ -36,6 +36,8 @@ struct Config {
     plugins: List<String> = []
     /// More files and folders to clear between rounds, inside the round server's folder.
     wipe: List<String> = []
+    /// Where the round's world and the server program go, in memory for example. The round server's folder if empty.
+    world_dir: String = ""
 }
 
 fn die(why: String) -> never {
@@ -69,6 +71,8 @@ fn read_config(path: String) -> Config {
     if let v = t.get("simulation_distance") { c.simulation_distance = v.as_i64() ?? c.simulation_distance }
     if let v = t.get("library_path") { c.library_path = v.as_str() ?? c.library_path }
     if let v = t.get("seed") { c.seed = v.as_i64() }
+    if let v = t.get("world_dir") { c.world_dir = v.as_str() ?? die("`world_dir` in launcher.toml must be text") }
+    if not c.world_dir.is_empty() and (not c.world_dir.starts_with("/") or c.world_dir.ends_with("/")) { die("`world_dir` in launcher.toml takes a full path to a folder of its own, without a / at the end") }
     c.plugins = texts(t, "plugins")
     c.wipe = texts(t, "wipe")
     for w in c.wipe {
@@ -144,6 +148,11 @@ fn folder(c: Config, which: str) -> String {
     return "{c.root}/{which}"
 }
 
+// The folder the round's world and its rescue journal are in.
+fn worlds(c: Config) -> String {
+    return if c.world_dir.is_empty() { folder(c, "game") } else { c.world_dir.copy() }
+}
+
 fn lay_out(c: Config, which: str, seed: String) {
     let at = folder(c, which)
     let port = if which == "lobby" { c.lobby_port } else { c.game_port }
@@ -179,7 +188,24 @@ fn lay_over(from: String, to: String) {
 }
 
 fn start(c: Config, which: str) -> Child {
-    var command = Command.new(c.calcite).dir(folder(c, which)).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this()
+    var program = c.calcite.copy()
+    let apart = which == "game" and not c.world_dir.is_empty()
+    if apart {
+        // The kernel reads the program's code from the disk as it's first used. On a disk that hung, a player's
+        // death stopped the game for 9 seconds that way, so the program goes where the world is.
+        program = "{c.world_dir}/calcite"
+        if let err(e) = make_dir_all(c.world_dir) { die("{e}") }
+        if let err(e) = copy(c.calcite, "{program}.new") { die("{e}") }
+        if let err(e) = rename("{program}.new", program) { die("{e}") }
+        // Calcite looks for this one beside itself.
+        let parts = c.calcite.split("/")
+        let beside = "{c.calcite[..c.calcite.len() - parts[parts.len() - 1].len()]}libwasmtime.so"
+        if exists(beside) {
+            if let err(e) = copy(beside, "{c.world_dir}/libwasmtime.so") { die("{e}") }
+        }
+    }
+    var command = Command.new(program).dir(folder(c, which)).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).ends_with_this()
+    if apart { command = command.args(["--universe", c.world_dir.copy()]) }
     if not c.library_path.is_empty() { command = command.env("LD_LIBRARY_PATH", c.library_path) }
     return match command.spawn() {
         ok(child) => child,
@@ -280,7 +306,10 @@ impl Launcher {
     }
 
     fn clear_round(self) {
-        for name in round_leftovers() { clear("{folder(self.config, "game")}/{name}") }
+        for name in round_leftovers() {
+            clear("{folder(self.config, "game")}/{name}")
+            if not self.config.world_dir.is_empty() { clear("{self.config.world_dir}/{name}") }
+        }
         for name in self.config.wipe { clear("{folder(self.config, "game")}/{name}") }
     }
 
@@ -411,7 +440,7 @@ impl Launcher {
     // Hands a world that isn't there yet to Section Store. Every world has an ID of its own, so the
     // rescue journal can't take one round's chunks for another's.
     fn pin(mut self) {
-        let at = "{folder(self.config, "game")}/world/storage"
+        let at = "{worlds(self.config)}/world/storage"
         if let err(e) = make_dir_all(at) { die("{e}") }
         var id = String()
         for _ in 0..32 { id.push_str("0123456789abcdef"[usize.wrap(self.random.next_u64() % 16)..][..1]) }
@@ -605,7 +634,11 @@ fn main() {
     }
     var resumed = false
     if let text = get("{folder(l.config, "game")}/round.json") {
-        if let ok(round) = Round.from_json_text(text) {
+        // A world in memory is gone once the machine restarts, and its round with it.
+        if not exists("{worlds(l.config)}/world/level.dat") {
+            say("the round's world is gone, so its round is over")
+            drop_file("{folder(l.config, "game")}/round.json")
+        } else if let ok(round) = Round.from_json_text(text) {
             l.round = round
             l.checked = l.round.settings.world_key()
             l.game = some(start(l.config, "game"))

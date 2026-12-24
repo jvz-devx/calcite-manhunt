@@ -54,6 +54,12 @@ dist/manhunt-launcher launcher.toml
 If the round server can't keep up once players spread out, lower `simulation_distance` and `view_distance` in
 `launcher.toml` first. Six players far apart ran well on 6 and 12.
 
+If the game stops for seconds at a time while the processor has little to do, the server is waiting for the
+disk, which is common on a VPS. Set `world_dir = "/dev/shm/manhunt"` in `launcher.toml` to keep the round's world
+and the server program in memory. A world takes 1 to 2 GB. The round survives a crash of the server, but not a
+restart of the machine: the launcher then looks for a new world. To update Calcite under a running round, put the
+new program in that folder too before you send `SIGUSR2`.
+
 Open both ports to your players. Stop with Ctrl+C or `SIGTERM`, which saves both servers. If a round was under
 way, it goes on at the next start.
 
