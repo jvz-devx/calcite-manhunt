@@ -35,8 +35,9 @@ It takes two servers because Calcite's extra worlds have no dragon fight or work
 ## Set up
 
 You need Linux on x86-64 and [Calx](https://github.com/ellipog/calcite/blob/main/docs/plugins/first-plugin.md)
-from 22 December 2026 or later on your `PATH`. Dream Luck uses Calcite's `loot` provider, which is newer than
-the last nightly, so the setup script builds Calcite from source.
+from 24 December 2026 or later on your `PATH`. The setup script builds Calcite from source, at the commit these
+rounds were tested on. If you use another one, take 24 December 2026 or later: the one of 22 December needed two
+to three times as long for a tick with players far apart.
 
 ```sh
 scripts/setup.sh      # builds Calcite in .deps, which takes a few minutes
@@ -52,7 +53,8 @@ dist/manhunt-launcher launcher.toml
 ```
 
 If the round server can't keep up once players spread out, lower `simulation_distance` and `view_distance` in
-`launcher.toml` first. Six players far apart ran well on 6 and 12.
+`launcher.toml` first. On 6 and 12, twelve bots far apart took 39 ms of the 50 ms a tick has, on 8 virtual cores of
+a Ryzen 9 7950X. They didn't fight or build, so real players cost more.
 
 If the game stops for seconds at a time while the processor has little to do, the server is waiting for the
 disk, which is common on a VPS. Set `world_dir = "/dev/shm/manhunt"` in `launcher.toml` to keep the round's world
