@@ -52,7 +52,7 @@ def dry_feet(bot):
 def start_round(runa, hugo, lives, events=False, off=(), lava=False, luck=False, pregen=None, pvp=False):
     check("both see a ready world", wait(lambda: "The world is ready" in runa.bar, 120), runa.bar)
     time.sleep(1.5)
-    check("everyone starts not ready", b"Not ready" in runa.hotbar[43 - 36] if 7 in runa.hotbar else "0 of 2" in runa.bar, runa.bar)
+    check("everyone starts not ready", wait(lambda: b"Not ready" in runa.hotbar[43 - 36] if 7 in runa.hotbar else "0 of 2" in runa.bar, 10), runa.bar)
     runa.use(8)
     time.sleep(1)
     check("the command block opens the admin menu", "players" in runa.title, runa.title)
